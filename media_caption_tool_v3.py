@@ -7827,20 +7827,17 @@ class CaptionApp:
             remove_thinking_tags_var,
         )
         thinking_switch.pack(side=tk.LEFT, padx=(18, 0))
-        for widget in (mtp_switch, mtp_switch.label, mtp_switch.canvas):
-            ToolTip(
-                widget,
-                "仅本地兼容模型生效；云 API 的 MTP 由服务商推理端管理。",
-            )
-        for widget in (
-            thinking_switch,
+        # 详细说明只在文字标题悬停时显示。此前同时给容器、文字和画布
+        # 绑定三个 ToolTip，鼠标进入标题时会触发多个提示窗口，导致说明
+        # 文本重复显示。开关本身仍可正常点击，但不再显示常驻说明。
+        ToolTip(
+            mtp_switch.label,
+            "仅本地兼容模型生效；云 API 的 MTP 由服务商推理端管理。",
+        )
+        ToolTip(
             thinking_switch.label,
-            thinking_switch.canvas,
-        ):
-            ToolTip(
-                widget,
-                "关闭兼容模型的思考输出，并清理最终标注中的思考区块。",
-            )
+            "关闭兼容模型的思考输出，并清理最终标注中的思考区块。",
+        )
         api_heading.grid(
             row=6, column=0, columnspan=3, sticky=tk.EW, pady=(12, 10)
         )
