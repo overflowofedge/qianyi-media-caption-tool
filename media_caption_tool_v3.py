@@ -240,7 +240,10 @@ THEMES = {
         "accent": "#79a4dc",
         "accent_dark": "#34465e",
         "warning": "#e0b52c",
-        "success": "#78c695",
+        # A soft, high-luminance sage/mint works better on the deep green-gray
+        # night surface than the previous saturated green.  It stays visible
+        # in the result table without making every successful row feel neon.
+        "success": "#A7D9B5",
         "danger": "#ee7a70",
         "info": "#79a4dc",
         "topbar": "#303934",
