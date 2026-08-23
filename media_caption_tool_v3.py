@@ -94,6 +94,7 @@ UI_SMALL_SIZE = 14
 UI_MEDIUM_SIZE = 15
 UI_TITLE_SIZE = 21
 UI_SECTION_SIZE = 16
+UI_TAB_SIZE = 16
 UI_MONO_SIZE = 13
 # Form controls need a slightly larger optical size than surrounding helper
 # text.  The adaptive typography hook below steps this down only on compact
@@ -277,11 +278,16 @@ THEMES = {
         "surface_alt": "#ebe8de",
         "border": "#d2cec2",
         "text": "#20201d",
-        "muted": "#69665f",
+        # Keep secondary copy clearly readable on the warm ivory surface.
+        # The previous gray was too close to the background at normal
+        # Windows brightness, especially in the workbench footer and tabs.
+        "muted": "#56544e",
         "accent": "#285c96",
         "accent_dark": "#e1e8ef",
         "warning": "#9b6e09",
-        "success": "#36744c",
+        # A deeper green keeps successful rows legible in the light theme;
+        # the former lighter green looked washed out against the ivory table.
+        "success": "#24663f",
         "danger": "#b84b43",
         "info": "#285c96",
         "topbar": "#fbfaf5",
@@ -1882,7 +1888,10 @@ class CaptionApp:
             darkcolor=COLORS["border"],
             borderwidth=1,
             relief=tk.FLAT,
-            font=small_font,
+            # These three inspector tabs are primary navigation, not helper
+            # copy. Give them a dedicated, slightly larger size so Chinese,
+            # Latin, and numeric glyphs remain easy to scan.
+            font=(ui_font, UI_TAB_SIZE),
         )
         style.map(
             "Compact.TNotebook.Tab",
