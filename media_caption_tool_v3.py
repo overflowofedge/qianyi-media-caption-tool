@@ -2865,10 +2865,13 @@ class CaptionApp:
         self.stats_var = tk.StringVar(value="总数 0  ·  成功 0  ·  跳过 0  ·  失败 0")
         task_status_row = ttk.Frame(task_bar, style="Surface.TFrame")
         task_status_row.pack(fill=tk.X, pady=(7, 0))
-        ttk.Label(
+        self.task_status_row = task_status_row
+        self.progress_status_label = ttk.Label(
             task_status_row, textvariable=self.progress_text_var,
-            width=16, anchor=tk.E, style="Surface.TLabel",
-        ).pack(side=tk.RIGHT)
+            width=16, anchor=tk.W, justify=tk.LEFT, wraplength=150,
+            style="Surface.TLabel",
+        )
+        self.progress_status_label.pack(side=tk.RIGHT, padx=(8, 2))
         ttk.Progressbar(
             task_status_row, variable=self.progress_var, maximum=100,
             mode="determinate",
@@ -9883,11 +9886,13 @@ class CaptionApp:
                     )
                     continue
                 self.progress_var.set(completed / total * 100 if total else 100)
-                self.progress_text_var.set(f"{completed}/{total}  ·  ETA {self._format_eta(eta)}")
+                self.progress_text_var.set(
+                    f"{completed}/{total}\nETA {self._format_eta(eta)}"
+                )
             elif kind == "analysis_progress":
                 completed, total = payload["completed"], payload["total"]
                 self.progress_var.set(completed / total * 100 if total else 100)
-                self.progress_text_var.set(f"相似图分析 {completed}/{total}")
+                self.progress_text_var.set(f"相似图分析\n{completed}/{total}")
             elif kind == "similar_done":
                 groups = payload["groups"]
                 self.similar_paths = {
@@ -9897,7 +9902,7 @@ class CaptionApp:
                 self.refresh_table()
                 self.progress_var.set(100)
                 self.progress_text_var.set(
-                    f"相似图 {len(groups)} 组 / {len(self.similar_paths)} 张"
+                    f"相似图 {len(groups)} 组\n{len(self.similar_paths)} 张"
                     if groups else "未发现相似图"
                 )
                 self._set_stage(3)
