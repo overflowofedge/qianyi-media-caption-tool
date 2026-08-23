@@ -2200,7 +2200,7 @@ class CaptionApp:
         self.tree.tag_configure("failed", foreground=COLORS["danger"])
         self.tree.tag_configure("success", foreground=COLORS["success"])
         self.tree.tag_configure("running", foreground=COLORS["info"])
-        self.tree.tag_configure("skipped", foreground=COLORS["muted"])
+        self.tree.tag_configure("skipped", foreground=COLORS["status_skipped"])
         self.tree.tag_configure("orphan", foreground=COLORS["warning"])
         self.project_tree.tag_configure("missing", foreground=COLORS["warning"])
 
@@ -3304,7 +3304,7 @@ class CaptionApp:
         self.tree.tag_configure("failed", foreground=COLORS["danger"])
         self.tree.tag_configure("success", foreground=COLORS["success"])
         self.tree.tag_configure("running", foreground=COLORS["info"])
-        self.tree.tag_configure("skipped", foreground=COLORS["muted"])
+        self.tree.tag_configure("skipped", foreground=COLORS["status_skipped"])
         self.tree.tag_configure("orphan", foreground=COLORS["warning"])
         self.gallery = MediaGallery(
             table_panel, self._gallery_selected, self._request_thumbnail,
