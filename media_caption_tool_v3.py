@@ -954,7 +954,11 @@ class MediaGallery(ttk.Frame):
         if width <= 1 or self._toplevel_is_iconic():
             self.cancel_pending_layout()
             return
-        if self._columns_for_width(width) == self._configured_columns:
+        page_size = self._page_size_for_viewport(width, self.canvas.winfo_height())
+        if (
+            self._columns_for_width(width) == self._configured_columns
+            and page_size == self.page_size
+        ):
             return
         self.cancel_pending_layout()
         self._render_after = self.after(80, self.refresh_layout)
@@ -962,6 +966,32 @@ class MediaGallery(ttk.Frame):
     @staticmethod
     def _columns_for_width(width: int) -> int:
         return max(2, max(320, int(width)) // 190)
+
+    @classmethod
+    def _page_size_for_viewport(cls, width: int, height: int) -> int:
+        """Choose enough cards to use a large gallery viewport.
+
+        The compact window keeps the historic 16-card page so its controls
+        remain predictable.  Once the workbench is maximized, the gallery
+        grows by rows as well as columns; this prevents a two-row grid from
+        leaving most of the material canvas empty.
+        """
+        width = max(1, int(width))
+        height = max(1, int(height))
+        if width < 1500 and height < 850:
+            return 16
+        columns = cls._columns_for_width(width)
+        rows = max(2, min(5, (height - 24) // 190))
+        return max(16, columns * rows)
+
+    def _apply_page_size_for_viewport(self, width: int, height: int) -> bool:
+        page_size = self._page_size_for_viewport(width, height)
+        if page_size == self.page_size:
+            return False
+        anchor = self.page * self.page_size
+        self.page_size = page_size
+        self.page = max(0, anchor // page_size)
+        return True
 
     def _toplevel_is_iconic(self) -> bool:
         try:
@@ -997,6 +1027,9 @@ class MediaGallery(ttk.Frame):
                 return
             self.canvas.itemconfigure(self.window_id, width=width)
         except tk.TclError:
+            return
+        if self._apply_page_size_for_viewport(width, self.canvas.winfo_height()):
+            self.render()
             return
         columns = self._columns_for_width(width)
         if columns == self._configured_columns:
@@ -1045,6 +1078,7 @@ class MediaGallery(ttk.Frame):
         self.status_labels.clear()
         self.canvas.yview_moveto(0)
         width = max(320, self.canvas.winfo_width())
+        self._apply_page_size_for_viewport(width, self.canvas.winfo_height())
         columns = self._columns_for_width(width)
         self._configure_grid_columns(columns)
         start = self.page * self.page_size

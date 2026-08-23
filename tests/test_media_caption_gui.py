@@ -125,6 +125,11 @@ class GuiTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_gallery_maximized_viewport_uses_additional_rows(self):
+        self.assertEqual(16, gui.MediaGallery._page_size_for_viewport(1280, 720))
+        self.assertEqual(32, gui.MediaGallery._page_size_for_viewport(1694, 908))
+        self.assertEqual(36, gui.MediaGallery._page_size_for_viewport(1770, 908))
+
     def test_preview_cache_and_layout_modes_skip_redundant_redraws(self):
         with tempfile.TemporaryDirectory() as directory:
             root_path = Path(directory)
