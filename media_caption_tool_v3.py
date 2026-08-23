@@ -6310,8 +6310,12 @@ class CaptionApp:
     def select_workflow(self, mode: str) -> None:
         if mode not in {"image", "video"}:
             return
-        if self.runner and self.runner.running:
-            return
+        # Navigation is allowed while a task is running. The previous guard
+        # silently swallowed clicks from the system-info page whenever the
+        # worker process was still alive, leaving the image/video buttons
+        # focused but apparently dead. Switching views does not cancel or
+        # mutate the active task; the task controls remain protected by their
+        # own running-state handling.
         self.media_mode_var.set(mode)
         self.show_workspace()
         self._media_mode_changed(scan=True)
@@ -10417,6 +10421,24 @@ def main() -> None:
         expected_provider_icons = {*PUBLIC_PROVIDER_KEYS, "connection"}
         if set(app.provider_icons) != expected_provider_icons:
             raise RuntimeError("供应商图标资源不完整")
+        # Navigation must remain responsive even if a worker is still alive.
+        # This reproduces the system-info -> image/video path that previously
+        # focused the button but returned before changing the visible page.
+        class _RunningMarker:
+            running = True
+
+        app.runner = _RunningMarker()
+        for nav_key, expected_mode in (("image", "image"), ("video", "video")):
+            app.show_system_info()
+            root.update_idletasks()
+            app.system_nav_buttons[nav_key].invoke()
+            root.update_idletasks()
+            if (
+                app.workspace_frame.winfo_manager() != "pack"
+                or app.media_mode_var.get() != expected_mode
+            ):
+                raise RuntimeError(f"系统说明页无法切换到{nav_key}工作流")
+        app.runner = None
         for theme_key in ("day", "night", "day"):
             app._set_theme(theme_key)
             root.update_idletasks()
