@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?logo=windows)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
 [![Tests](https://img.shields.io/badge/Tests-99%20passed-35B46F)](./tests)
-[![Version](https://img.shields.io/badge/Release-v3.6.6-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
+[![Version](https://img.shields.io/badge/Release-v3.6.7-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
 
 > 公开仓库与 Release 已清空 API Key、自定义接口值、用户提示词和提示词预设。用户在软件内填写的密钥使用 Windows DPAPI 分平台加密，只保存在当前 Windows 账户的本地应用目录。
 
@@ -46,7 +46,7 @@
 | 一次扫描，完整配对 | 递归发现图片、视频和同名 TXT，立即区分缺少标签、无效标签、孤立 TXT、不可读媒体与输出冲突。 |
 | 面向训练目标的提示策略 | 可选择训练主体、风格 LoRA 或风景/场景侧重点，支持中文自然语言、英文描述和逗号词组标签。 |
 | 双层提示词编辑 | 用户要求与系统提示词模板分区编辑；公开版不内置模板，用户自行编写或导入并只保存在本机。 |
-| 画布优先导航 | 左侧固定显示项目中心、图像打标、视频反推、单次反推、平台设置和系统说明，中央素材画布不再被低频参数挤占。 |
+| 画布优先导航 | 顶部固定显示项目中心、图像打标、视频反推、单次反推和系统说明；平台设置与采样参数集中在工作区左侧，中央素材画布不再被低频参数挤占。 |
 | 视频反推入口 | 视频任务拥有独立顶栏入口和任务状态，继续复用可靠的扫描、批处理、停止与恢复主线。 |
 | 独立单次反推 | 无需创建项目即可拖入、上传或粘贴一张图片；音视频可在内嵌编辑器中手工选择起止位置、预览、仅保存或截取后反推。单次结果可编辑、复制和另存，不改写当前批量项目。 |
 | 折叠采样面板 | 任务设置中可展开 Max Tokens、Temperature、Top P、Top K、频率/存在惩罚和 Seed，并提供稳定、平衡、创意三组预设。 |
@@ -69,7 +69,7 @@
 
 ## 典型工作流
 
-只想临时处理一个素材时，可从项目中心或左侧导航直接进入“单次反推”：图片支持拖放、点击选择和 `Ctrl+V` 粘贴；音视频支持手工选择片段，原文件不会被修改。
+只想临时处理一个素材时，可从顶部模块栏进入“单次反推”：图片支持拖放、点击选择和 `Ctrl+V` 粘贴；音视频支持手工选择片段，原文件不会被修改。
 
 1. 在项目中心添加一个媒体目录。
 2. 进入图像打标或视频反推，在右侧“任务设置”中选择输出格式、语言、训练侧重点、触发词和并发数。
@@ -240,7 +240,7 @@ python -m venv .venv312
 ## 构建 Windows EXE
 
 ```powershell
-.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.6.spec
+.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.7.spec
 ```
 
 构建配置只收集运行所需代码与视觉资源，不打入 API Key、用户设置、项目记录或本地模型权重。如果存在 `assets/media/`，构建时会一并收集 FFmpeg 媒体组件。
@@ -256,7 +256,7 @@ python -m venv .venv312
 ├── media_caption_core.py         # 扫描、模型路由、HTTP、日志与批任务
 ├── media_caption_worker.py       # 按需媒体 Worker、安全通信与 FFmpeg 接口
 ├── media_caption_tool_v3.py      # Tkinter 桌面工作台
-├── MediaCaptionTool-3.6.6.spec   # PyInstaller 单文件构建
+├── MediaCaptionTool-3.6.7.spec   # PyInstaller 单文件构建
 ├── CHANGELOG.md                  # 每次公开版本的完整更新记录
 ├── SECURITY.md                   # 凭据、模板、本地数据与发布边界
 ├── requirements.txt              # 基础依赖

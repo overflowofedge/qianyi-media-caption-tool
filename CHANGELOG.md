@@ -2,6 +2,15 @@
 
 本文件记录芊熠智能打标工作台每个公开版本的主要变化。日期均使用北京时间。
 
+## [3.6.7] - 2026-08-25
+
+- 修复日光/夜光切换后经典 Tk 控件、滚动文本区、预览画布和外层容器偶发保留旧主题颜色的问题。
+- 新增全局主题审计与二次重绘同步，覆盖结果、提示词、运行日志、下拉弹层、菜单、滚动条和任务设置区域。
+- 项目中心新增“类型”列，自动标明“图片项目”或“视频项目”；旧项目会根据媒体文件自动识别。
+- 移除项目页、任务设置页、单次反推页和系统说明页中的重复“平台设置”入口，保留工作区左侧完整平台设置功能。
+- 更新图文使用手册、项目中心截图、工作区截图和 Windows 构建配置；公开发布包不包含 API Key、用户提示词、项目目录、运行日志或个人素材。
+- 完成源码编译、GUI 冒烟测试、主题回归检查和冻结版 EXE 启动检查。
+
 ## [3.6.6] - 2026-08-22
 
 - 发布当前稳定版，统一应用、Windows 文件资源、构建 spec、README 与 Release 文档的版本号为 `3.6.6`。
@@ -163,6 +172,7 @@
 - API Key 使用 Windows DPAPI 加密，本地视觉语言模型可选单并发运行。
 - 44 项自动化测试与标准离线压力测试通过。
 
+[3.6.7]: https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/tag/v3.6.7
 [3.6.6]: https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/tag/v3.6.6
 [3.6.5]: https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/tag/v3.6.5
 [3.6.4]: https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/tag/v3.6.4
