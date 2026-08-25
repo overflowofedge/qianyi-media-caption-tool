@@ -40,7 +40,10 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # UPX-packed unsigned PyInstaller binaries are frequently over-detected
+    # by Microsoft Defender as Sabsik-style heuristics. Keep the release
+    # executable unpacked; it is larger but materially safer to distribute.
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
