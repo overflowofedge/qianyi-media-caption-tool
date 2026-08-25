@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 import webbrowser
 
-from PIL import Image, ImageDraw, ImageGrab, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageGrab, ImageOps, ImageTk
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -1263,7 +1263,7 @@ class CaptionApp:
         self.preview_image = None
         self._preview_source_image: Image.Image | None = None
         self._preview_source_key: tuple[str, int, int] | None = None
-        self._preview_render_key: tuple[str, int, int, int, int] | None = None
+        self._preview_render_key: tuple[str, int, int, int, int, bool] | None = None
         self.closing = False
         self.selected_paths: set[str] = set()
         self.single_image_path: Path | None = None
@@ -1318,6 +1318,8 @@ class CaptionApp:
         self._filter_bar_layout: str | None = None
         self._canvas_heading_compact: bool | None = None
         self._preview_panel_layout: tuple[int, int] | None = None
+        self._preview_nav_hide_after_id = None
+        self._preview_nav_visible = False
         self._system_features_wraplength: int | None = None
         self._typography_bucket: str | None = None
         self._window_suspended = False
@@ -2154,12 +2156,17 @@ class CaptionApp:
             # tk_setPalette here repaints every widget in the process and is
             # what made the theme switch visibly crawl on Windows.
             self._configure_style(apply_global_palette=False)
+            self._sync_classic_palette_widgets(THEMES[self.theme_key])
             self._apply_native_theme()
             self._refresh_toolbar_icons()
             self._refresh_theme_buttons()
             self._adaptive_typography(force=True)
         finally:
             self._set_window_redraw(True)
+            # A native Windows expose pass can restore a cached brush after
+            # WM_SETREDRAW is enabled. Run one final idle synchronization so
+            # no old-theme rectangle remains visible after the switch.
+            self._schedule_theme_sync()
 
     def _apply_native_theme(self) -> None:
         self.root.configure(background=COLORS["bg"])
@@ -2954,7 +2961,6 @@ class CaptionApp:
             ("image", "图像打标", "▧", lambda: self.select_workflow("image")),
             ("video", "视频反推", "▶", lambda: self.select_workflow("video")),
             ("single", "单次反推", "✦", self.show_single_reverse),
-            ("platform", "平台设置", "☷", self.open_platform_config),
             ("system", "系统说明", "ⓘ", self.show_system_info),
         )
         self.nav_buttons = {}
@@ -2978,7 +2984,6 @@ class CaptionApp:
                 ("image", "图像打标"),
                 ("video", "视频反推"),
                 ("single", "单次反推"),
-                ("platform", "平台设置"),
                 ("system", "系统说明"),
             )
         ]
@@ -3333,7 +3338,7 @@ class CaptionApp:
         self.preview_viewport = tk.Frame(
             self.preview_tab, background=COLORS["media_bg"], height=360,
         )
-        self.preview_viewport.pack(fill=tk.X, pady=(8, 8))
+        self.preview_viewport.pack(fill=tk.X, pady=(8, 0))
         self.preview_viewport.pack_propagate(False)
         self.preview_label = tk.Label(
             self.preview_viewport, text="选择素材查看详情", anchor=tk.CENTER,
@@ -3342,12 +3347,19 @@ class CaptionApp:
         self.preview_label.pack(fill=tk.BOTH, expand=True)
         self._preview_resize_after = None
         self.preview_label.bind("<Configure>", self._preview_resized)
+        for widget in (self.preview_viewport, self.preview_label):
+            widget.bind("<Enter>", self._preview_nav_enter, add="+")
+            widget.bind("<Leave>", self._preview_nav_leave, add="+")
+            widget.bind("<Button-1>", self._preview_nav_click, add="+")
+
+        # Keep the selected-material metadata available to the controller,
+        # but leave it out of the visual stack so the three inspector tabs
+        # sit directly below the preview as in the original layout.
         self.selected_item_var = tk.StringVar(value="尚未选择素材")
         self.selected_item_label = ttk.Label(
             self.preview_tab, textvariable=self.selected_item_var,
             style="Muted.TLabel", anchor=tk.W, justify=tk.LEFT,
         )
-        self.selected_item_label.pack(fill=tk.X, pady=(0, 8))
 
         inspector_tabs = ttk.Notebook(self.preview_tab, style="Compact.TNotebook")
         inspector_tabs.pack(fill=tk.BOTH, expand=True)
@@ -3536,9 +3548,6 @@ class CaptionApp:
             task_intro, textvariable=self.workflow_mode_var,
             style="Title.TLabel",
         ).pack(side=tk.LEFT)
-        ttk.Button(
-            task_intro, text="平台设置", command=self.open_platform_config
-        ).pack(side=tk.RIGHT)
         ttk.Label(
             self.task_settings_content, textvariable=self.platform_status_var,
             style="Muted.TLabel",
@@ -3655,10 +3664,7 @@ class CaptionApp:
         ).pack(anchor=tk.W, pady=(2, 0))
         actions = ttk.Frame(topbar, style="Topbar.TFrame")
         actions.pack(side=tk.RIGHT)
-        ttk.Button(
-            actions, text="平台设置", command=self.open_platform_config
-        ).pack(side=tk.LEFT)
-        self._build_theme_toggle(actions).pack(side=tk.LEFT, padx=(10, 0))
+        self._build_theme_toggle(actions).pack(side=tk.LEFT)
 
         module_bar = ttk.Frame(
             self.single_reverse_frame, style="Topbar.TFrame", padding=(12, 8)
@@ -3669,7 +3675,6 @@ class CaptionApp:
             ("image", "图像打标", lambda: self.select_workflow("image")),
             ("video", "视频反推", lambda: self.select_workflow("video")),
             ("single", "单次反推", self.show_single_reverse),
-            ("platform", "平台设置", self.open_platform_config),
             ("system", "系统说明", self.show_system_info),
         )
         self.single_nav_buttons = {}
@@ -4465,15 +4470,17 @@ class CaptionApp:
 
         project_panel = ttk.Frame(center_body, style="Surface.TFrame", padding=1)
         project_panel.pack(fill=tk.BOTH, expand=True)
-        columns = ("project", "path", "state", "progress", "updated")
+        columns = ("project", "type", "path", "state", "progress", "updated")
         self.project_tree = ttk.Treeview(project_panel, columns=columns, show="headings", selectmode="browse")
         self.project_tree.heading("project", text="项目")
+        self.project_tree.heading("type", text="类型")
         self.project_tree.heading("path", text="目录")
         self.project_tree.heading("state", text="状态")
         self.project_tree.heading("progress", text="进度")
         self.project_tree.heading("updated", text="最近运行")
         self.project_tree.column("project", width=150, minwidth=115, stretch=False)
-        self.project_tree.column("path", width=300, minwidth=200)
+        self.project_tree.column("type", width=105, minwidth=90, anchor=tk.CENTER, stretch=False)
+        self.project_tree.column("path", width=290, minwidth=200)
         self.project_tree.column("state", width=100, minwidth=88, anchor=tk.CENTER, stretch=False)
         self.project_tree.column("progress", width=95, minwidth=88, anchor=tk.CENTER, stretch=False)
         self.project_tree.column("updated", width=138, minwidth=128, anchor=tk.CENTER, stretch=False)
@@ -4491,6 +4498,43 @@ class CaptionApp:
             style="Muted.TLabel",
         ).pack(side=tk.LEFT)
         ttk.Label(footer, text="READY / LOCAL", style="Brand.TLabel").pack(side=tk.RIGHT)
+
+    @staticmethod
+    def _project_type_label(folder: Path, summary: dict) -> str:
+        """Return the user-facing media type for a project-center row.
+
+        New projects persist their workflow mode, which is authoritative. For
+        older projects created before mode metadata was written, inspect the
+        directory so the center can still distinguish image-only and
+        video-only projects without changing how the project is opened.
+        """
+        mode = str(summary.get("mode") or "").casefold()
+        if summary.get("mode_explicit") and mode in {"image", "video"}:
+            return "视频项目" if mode == "video" else "图片项目"
+        if not folder.is_dir():
+            return "视频项目" if mode == "video" else "图片项目"
+
+        has_image = False
+        has_video = False
+        try:
+            for path in folder.rglob("*"):
+                if not path.is_file():
+                    continue
+                suffix = path.suffix.casefold()
+                if suffix in IMAGE_EXTENSIONS:
+                    has_image = True
+                elif suffix in VIDEO_EXTENSIONS:
+                    has_video = True
+                if has_image and has_video:
+                    break
+        except OSError:
+            # A directory can disappear or become inaccessible while the
+            # project center refreshes. Fall back to the stored/default mode.
+            pass
+
+        if has_video and not has_image:
+            return "视频项目"
+        return "图片项目"
 
     def _build_system_info(self) -> None:
         topbar = ttk.Frame(
@@ -4523,7 +4567,6 @@ class CaptionApp:
             ("image", "图像打标", lambda: self.select_workflow("image")),
             ("video", "视频反推", lambda: self.select_workflow("video")),
             ("single", "单次反推", self.show_single_reverse),
-            ("platform", "平台设置", self.open_platform_config),
             ("system", "系统说明", self.show_system_info),
         )
         self.system_nav_buttons = {}
@@ -5281,7 +5324,14 @@ class CaptionApp:
             row = self.project_tree.insert(
                 "",
                 tk.END,
-                values=(summary["name"], str(folder), state, progress, updated),
+                values=(
+                    summary["name"],
+                    self._project_type_label(folder, summary),
+                    str(folder),
+                    state,
+                    progress,
+                    updated,
+                ),
                 tags=("missing",) if not summary["exists"] else (),
             )
             self.project_paths[row] = folder
@@ -5461,6 +5511,8 @@ class CaptionApp:
         self.preview_image = None
         self.preview_label.configure(image="", text="选择任务项")
         self.result_text.delete("1.0", tk.END)
+        self._preview_nav_visible = False
+        self._update_preview_navigation()
         self.log_text.delete("1.0", tk.END)
         self.progress_var.set(0)
         self.progress_text_var.set("")
@@ -5632,6 +5684,7 @@ class CaptionApp:
                 widget.redraw()
 
     def _sync_native_theme_widgets(self) -> None:
+        self._sync_classic_palette_widgets(THEMES[self.theme_key])
         self._sync_themed_text_widgets()
         self._sync_combobox_popdowns()
         self._sync_themed_menus()
@@ -5823,6 +5876,94 @@ class CaptionApp:
             self._style_text(
                 widget, readonly=readonly, palette=palette, register=False
             )
+
+    def _sync_classic_palette_widgets(self, palette: dict[str, str]) -> None:
+        """Repair classic Tk widgets that retained a previous theme color.
+
+        ttk widgets follow their styles, but Text, Canvas, Frame and the
+        ScrolledText wrapper use native Tk options. Windows can keep an old
+        brush on one of those widgets after a theme switch, especially when
+        the selected theme is already active. Match only unambiguous semantic
+        colors from either theme, leaving image/status colors untouched.
+        """
+        source_values: dict[str, set[str]] = {}
+        for source_palette in THEMES.values():
+            for key, value in source_palette.items():
+                normalized = str(value).casefold()
+                source_values.setdefault(normalized, set()).add(key)
+        replacement: dict[str, str] = {}
+        for source_value, keys in source_values.items():
+            targets = {
+                str(palette[key])
+                for key in keys
+                if key in palette
+            }
+            if len(targets) == 1:
+                target = next(iter(targets))
+            else:
+                # Classic widgets do not form the ttk top bar. When a source
+                # color is shared by surface/topbar or border/topbar_border,
+                # prefer the ordinary surface/border role for native widgets.
+                preferred_key = next(
+                    (
+                        key
+                        for key in ("surface", "border", "accent")
+                        if key in keys and key in palette
+                    ),
+                    None,
+                )
+                target = str(palette[preferred_key]) if preferred_key else None
+            if target:
+                replacement[source_value] = str(target)
+
+        classic_types = (
+            tk.Tk,
+            tk.Toplevel,
+            tk.Frame,
+            tk.Label,
+            tk.Canvas,
+            tk.Text,
+            tk.Listbox,
+            tk.Entry,
+            tk.Spinbox,
+            tk.Button,
+            tk.Checkbutton,
+            tk.Radiobutton,
+            tk.Menubutton,
+            tk.Scrollbar,
+            tk.Scale,
+        )
+        options = (
+            "background",
+            "foreground",
+            "highlightbackground",
+            "highlightcolor",
+            "insertbackground",
+            "selectbackground",
+            "selectforeground",
+            "troughcolor",
+            "activebackground",
+            "activeforeground",
+            "disabledbackground",
+            "disabledforeground",
+            "readonlybackground",
+            "selectcolor",
+        )
+        for widget in self._walk_widget_tree():
+            if not isinstance(widget, classic_types):
+                continue
+            for option in options:
+                try:
+                    current = str(widget.cget(option)).casefold()
+                except (tk.TclError, TypeError, ValueError):
+                    continue
+                target = replacement.get(current)
+                if target is None or target.casefold() == current:
+                    continue
+                try:
+                    widget.configure(**{option: target})
+                except (tk.TclError, TypeError, ValueError):
+                    pass
 
     def _schedule_theme_sync(self) -> None:
         if self.closing:
@@ -9502,28 +9643,28 @@ class CaptionApp:
         )
         messages = {
             "idle": ("● 等待选择素材", "SurfaceMuted.TLabel", "标注结果"),
-            "empty": ("● 当前素材尚无标注", "SurfaceMuted.TLabel", "标注结果"),
+            "empty": ("● 当前无标注文件", "SurfaceMuted.TLabel", "标注结果"),
             "loaded": ("● 已载入当前 TXT", "SurfaceMuted.TLabel", "标注结果"),
             "multiple": ("● 已选择多项素材", "SurfaceMuted.TLabel", "标注结果"),
             "running": (
                 "● 正在生成新标注，完成后将自动覆盖",
                 "SurfaceMuted.TLabel",
-                "标注结果 · 生成中",
+                "标注结果",
             ),
             "success": (
                 f"● 标注结果已更新{elapsed}",
                 "StatusSuccess.TLabel",
-                "标注结果 · 已更新",
+                "标注结果",
             ),
             "failed": (
                 f"● 生成失败，已保留原标注{elapsed}",
                 "StatusError.TLabel",
-                "标注结果 · 失败",
+                "标注结果",
             ),
             "cancelled": (
                 f"● 任务已停止，已保留原标注{elapsed}",
                 "SurfaceMuted.TLabel",
-                "标注结果 · 已停止",
+                "标注结果",
             ),
         }
         text, style, tab_text = messages.get(state, messages["idle"])
@@ -10080,6 +10221,169 @@ class CaptionApp:
         self._sync_selection_widgets()
         self._display_selection()
 
+    def _cancel_preview_nav_hide(self) -> None:
+        if self._preview_nav_hide_after_id is None:
+            return
+        try:
+            self.root.after_cancel(self._preview_nav_hide_after_id)
+        except tk.TclError:
+            pass
+        self._preview_nav_hide_after_id = None
+
+    def _preview_nav_enter(self, _event=None) -> None:
+        self._cancel_preview_nav_hide()
+        self._preview_nav_visible = True
+        self._update_preview_navigation()
+
+    def _preview_nav_click(self, event) -> None:
+        """Use the preview edges as transparent hit areas for navigation."""
+        if not self._preview_nav_visible or len(self.selected_paths) != 1:
+            return
+        paths = self._preview_navigation_paths()
+        if len(paths) < 2:
+            return
+        try:
+            width = max(1, int(self.preview_label.winfo_width()))
+            image_width = (
+                int(self.preview_image.width())
+                if self.preview_image is not None
+                else width
+            )
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            width = 1
+            image_width = 1
+        image_left = max(0, (width - image_width) // 2)
+        image_right = min(width, image_left + image_width)
+        edge_zone = max(48, min(92, image_width // 5))
+        x = int(getattr(event, "x", 0))
+        if x <= image_left + edge_zone:
+            self._navigate_preview(-1)
+            return "break"
+        elif x >= image_right - edge_zone:
+            self._navigate_preview(1)
+            return "break"
+
+    def _preview_nav_leave(self, _event=None) -> None:
+        self._cancel_preview_nav_hide()
+        if self.closing:
+            return
+        try:
+            self._preview_nav_hide_after_id = self.root.after(
+                260, self._hide_preview_navigation
+            )
+        except tk.TclError:
+            self._preview_nav_hide_after_id = None
+
+    def _hide_preview_navigation(self) -> None:
+        self._preview_nav_hide_after_id = None
+        self._preview_nav_visible = False
+        self._update_preview_navigation()
+
+    def _preview_navigation_paths(self) -> list[Path]:
+        media_paths = {
+            str(item["path"]): Path(item["path"])
+            for item in self.items.values()
+            if not item.get("is_orphan", False)
+            and self._is_media_path(Path(item["path"]))
+            and self._visible(item)
+        }
+        if not media_paths:
+            media_paths = {
+                value: Path(value)
+                for value in self.selected_paths
+                if self._is_media_path(Path(value))
+            }
+        return sorted(media_paths.values(), key=lambda path: str(path).casefold())
+
+    def _update_preview_navigation(self) -> None:
+        paths = self._preview_navigation_paths()
+        if len(paths) < 2 or len(self.selected_paths) != 1:
+            self._preview_nav_visible = False
+        self._preview_render_key = None
+        if not self.closing and len(self.selected_paths) == 1:
+            self._refresh_selected_preview()
+
+    def _navigate_preview(self, direction: int) -> None:
+        if len(self.selected_paths) != 1:
+            return
+        paths = self._preview_navigation_paths()
+        if len(paths) < 2:
+            return
+        current = Path(next(iter(self.selected_paths)))
+        try:
+            index = paths.index(current)
+        except ValueError:
+            return
+        target_index = index + (1 if direction > 0 else -1)
+        if not 0 <= target_index < len(paths):
+            return
+        self.selected_paths = {str(paths[target_index])}
+        self._sync_selection_widgets()
+        self._display_selection()
+
+    def _draw_preview_navigation(self, preview: Image.Image) -> Image.Image:
+        """Draw only translucent chevrons onto the preview bitmap.
+
+        Tk labels cannot provide per-pixel alpha, so placing a label over the
+        image always creates a rectangular background. Drawing the chevrons
+        into the already-scaled bitmap keeps the image unobstructed and leaves
+        no opaque navigation blocks behind.
+        """
+        if not self._preview_nav_visible or len(self._preview_navigation_paths()) < 2:
+            return preview
+        try:
+            color_value = str(COLORS.get("text", "#FFFFFF")).lstrip("#")
+            color = tuple(
+                int(color_value[index : index + 2], 16)
+                for index in (0, 2, 4)
+            )
+        except (TypeError, ValueError):
+            color = (255, 255, 255)
+        rgba = preview.convert("RGBA")
+        width, height = rgba.size
+        size = max(22, min(46, int(min(width, height) * 0.105)))
+        stroke = max(3, min(7, size // 5))
+        edge = max(18, int(width * 0.065))
+        center_y = height // 2
+        left_points = [
+            (edge + size, center_y - size),
+            (edge, center_y),
+            (edge + size, center_y + size),
+        ]
+        right_edge = width - edge
+        right_points = [
+            (right_edge - size, center_y - size),
+            (right_edge, center_y),
+            (right_edge - size, center_y + size),
+        ]
+        glow_layer = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+        glow_draw = ImageDraw.Draw(glow_layer, "RGBA")
+        for points in (left_points, right_points):
+            closed = [*points, points[0]]
+            glow_draw.polygon(points, fill=(94, 170, 255, 75))
+            glow_draw.line(
+                closed,
+                fill=(138, 204, 255, 235),
+                width=stroke + 5,
+                joint="curve",
+            )
+        glow_layer = glow_layer.filter(
+            ImageFilter.GaussianBlur(radius=max(3, stroke * 2))
+        )
+        rgba = Image.alpha_composite(rgba, glow_layer)
+        draw = ImageDraw.Draw(rgba, "RGBA")
+        for points in (left_points, right_points):
+            closed = [*points, points[0]]
+            draw.polygon(points, fill=(*color, 72))
+            draw.line(
+                closed,
+                fill=(255, 255, 255, 238),
+                width=stroke,
+                joint="curve",
+            )
+        glow_layer.close()
+        return rgba
+
     def _preview_resized(self, _event=None) -> None:
         if self.closing or self._window_suspended or len(self.selected_paths) != 1:
             return
@@ -10117,7 +10421,12 @@ class CaptionApp:
             source_key = (str(path), stat.st_mtime_ns, stat.st_size)
             max_width = max(120, self.preview_label.winfo_width() - 24)
             max_height = max(100, self.preview_label.winfo_height() - 24)
-            render_key = (*source_key, max_width, max_height)
+            render_key = (
+                *source_key,
+                max_width,
+                max_height,
+                bool(self._preview_nav_visible),
+            )
             if render_key == self._preview_render_key and self.preview_image is not None:
                 return
             if source_key != self._preview_source_key or self._preview_source_image is None:
@@ -10134,6 +10443,7 @@ class CaptionApp:
             preview.thumbnail(
                 (max_width, max_height), Image.Resampling.LANCZOS
             )
+            preview = self._draw_preview_navigation(preview)
             self.preview_image = ImageTk.PhotoImage(
                 preview.copy(), master=self.root
             )
@@ -10149,6 +10459,7 @@ class CaptionApp:
         self.result_text.delete("1.0", tk.END)
         self.save_result_button.config(state=tk.DISABLED)
         paths = [Path(value) for value in sorted(self.selected_paths)]
+        self._update_preview_navigation()
         if not paths:
             self.preview_label.config(image="", text="选择任务项")
             self.selected_item_var.set("尚未选择素材")
@@ -10195,6 +10506,8 @@ class CaptionApp:
                 self.result_text.insert("1.0", f"读取结果失败：{error}")
                 self._set_result_feedback("failed")
         else:
+            # 没有对应 TXT 时仅提示当前缺少标注文件；真正开始任务后，
+            # _refresh_selected_result() 会切换到“正在生成新标注”。
             self._set_result_feedback("empty")
         if path.suffix.casefold() in {".mp4", ".mov", ".avi"}:
             size_mb = path.stat().st_size / 1024 / 1024

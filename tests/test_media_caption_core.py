@@ -175,7 +175,7 @@ class CoreTests(unittest.TestCase):
             'version="assets/qianyi-version-info.txt"', spec_text
         )
         self.assertIn(
-            f'name="MediaCaptionTool-{core.APP_VERSION}-Studio"',
+            f'name="MediaCaptionTool-{core.APP_VERSION}-Windows-x64"',
             spec_text,
         )
 

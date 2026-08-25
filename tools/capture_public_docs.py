@@ -19,7 +19,7 @@ import media_caption_tool_v3 as gui
 
 
 OUTPUT = ROOT / "docs" / "images"
-PUBLIC_PROJECT_PATH = r"D:\AI-Datasets\人物训练集"
+PUBLIC_PROJECT_PATH = r"D:\Datasets\人物训练集"
 
 
 class MemorySecretStore(core.SecretStore):
@@ -76,17 +76,26 @@ def populate_public_project_rows(app: gui.CaptionApp) -> None:
     for item in app.project_tree.get_children():
         app.project_tree.delete(item)
     rows = (
-        ("人物训练集", PUBLIC_PROJECT_PATH, "已完成", "48 / 48", "2026-08-14 21:30"),
+        (
+            "人物训练集",
+            "图片项目",
+            PUBLIC_PROJECT_PATH,
+            "已完成",
+            "48 / 48",
+            "2026-08-14 21:30",
+        ),
         (
             "产品素材复核",
-            r"D:\AI-Datasets\产品素材复核",
+            "图片项目",
+            r"D:\Datasets\产品素材复核",
             "进行中",
             "66 / 120",
             "2026-08-14 20:42",
         ),
         (
             "短视频分镜",
-            r"D:\AI-Datasets\短视频分镜",
+            "视频项目",
+            r"D:\Datasets\短视频分镜",
             "上次中断",
             "11 / 27",
             "2026-08-13 23:18",

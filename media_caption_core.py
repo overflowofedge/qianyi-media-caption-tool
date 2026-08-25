@@ -40,7 +40,7 @@ from media_caption_worker import (
 
 
 APP_NAME = "Media Caption Tool"
-APP_VERSION = "3.6.6"
+APP_VERSION = "3.6.7"
 GITHUB_REPOSITORY = "wozhendemeiyou/qianyi-media-caption-tool"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPOSITORY}/releases"
 GITHUB_LATEST_RELEASE_API = (
@@ -3376,6 +3376,8 @@ def load_project_summary(folder: Path, data_root: Path | None = None) -> dict[st
         except (TypeError, ValueError):
             return 0
 
+    mode_value = str(metadata.get("mode") or "").casefold()
+
     return {
         "folder": str(folder),
         "name": folder.name or str(folder),
@@ -3386,7 +3388,12 @@ def load_project_summary(folder: Path, data_root: Path | None = None) -> dict[st
         "success": count("success"),
         "skipped": count("skipped"),
         "failed": count("failed"),
-        "mode": str(metadata.get("mode") or "image"),
+        # Keep the historical image fallback for callers that need a runnable
+        # mode, while exposing whether the project metadata actually recorded
+        # an explicit image/video mode.  The project center uses this flag to
+        # classify older projects by their media files instead of guessing.
+        "mode": mode_value or "image",
+        "mode_explicit": mode_value in {"image", "video"},
     }
 
 
