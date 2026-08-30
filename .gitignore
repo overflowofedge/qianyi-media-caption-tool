@@ -5,8 +5,11 @@ __pycache__/
 
 # Build and release output
 build/
+build-*/
 dist/
+dist-*/
 dist-stage/
+发布包-*/
 *.zip
 *.exe
 
