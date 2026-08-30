@@ -40,11 +40,28 @@ from media_caption_worker import (
 
 
 APP_NAME = "Media Caption Tool"
-APP_VERSION = "3.6.7"
+APP_VERSION = "3.6.8"
 GITHUB_REPOSITORY = "wozhendemeiyou/qianyi-media-caption-tool"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPOSITORY}/releases"
 GITHUB_LATEST_RELEASE_API = (
     f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
+)
+# Public cloud-drive share pages used as the fallback distribution channels.
+# Keep these URLs separate from the update parser so the owner can replace a
+# share link without touching any API or user data.  A share page may expose a
+# version in its title/file name; a small JSON manifest is also supported (see
+# ``check_cloud_update_source``).
+CLOUD_UPDATE_SOURCES = (
+    {
+        "key": "quark",
+        "label": "夸克网盘",
+        "url": "https://pan.quark.cn/s/dc4956024d46",
+    },
+    {
+        "key": "baidu",
+        "label": "百度网盘",
+        "url": "https://pan.baidu.com/s/1fyEl7vIH8N3wPx7YmZertg",
+    },
 )
 CODING_CHAT_URL = "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions"
 STANDARD_CHAT_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
@@ -109,6 +126,30 @@ LLAMA_CPP_IMAGE_MAX_DIMENSION = 1280
 LLAMA_CPP_IMAGE_SIZE_LIMIT = 512 * 1024
 HEIF_DECODE_LOCK = threading.Lock()
 SEED_2_0_PLAN_END_DATE = date(2026, 8, 8)
+
+
+def is_mmproj_model_path(path: str | Path) -> bool:
+    """Return whether a GGUF filename looks like a llama.cpp mmproj file.
+
+    llama.cpp accepts the vision projection separately via ``--mmproj``.  A
+    projection is commonly named ``mmproj-*.gguf`` or ``*-mmproj*.gguf``;
+    checking the filename here lets both the GUI and the core client catch a
+    main-model/mmproj mix-up before an owned llama-server is started.
+    """
+    name = Path(path).stem.casefold().strip()
+    if not name:
+        return False
+    return (
+        name == "mmproj"
+        or name.startswith("mmproj-")
+        or name.startswith("mmproj_")
+        or name.endswith("-mmproj")
+        or name.endswith("_mmproj")
+        or "-mmproj-" in name
+        or "_mmproj_" in name
+        or "-mmproj_" in name
+        or "_mmproj-" in name
+    )
 
 
 @dataclass(frozen=True)
@@ -761,6 +802,205 @@ def normalize_sampling(value: Any) -> dict[str, Any]:
     }
 
 
+def recommended_concurrency(
+    backend: str,
+    local_runtime: str = "huggingface",
+    requested: Any = 1,
+    *,
+    available_vram_mb: Any | None = None,
+) -> int:
+    """Return a conservative concurrency recommendation without overriding user choice.
+
+    API requests can normally benefit from the configured worker count.  A
+    local visual model shares one process/KV cache, so the safe recommendation
+    is deliberately lower; callers may still honor the user's requested value
+    after displaying the warning.
+    """
+    requested_value = bounded_int(requested, 1, 1, MAX_CONCURRENCY)
+    if str(backend or "").casefold() != "local":
+        return requested_value
+    runtime = str(local_runtime or "huggingface").casefold()
+    if runtime in {"lmstudio", "llamacpp"}:
+        return 1
+    try:
+        vram_mb = float(available_vram_mb)
+    except (TypeError, ValueError):
+        vram_mb = 0.0
+    if vram_mb > 0:
+        if vram_mb < 8192:
+            return 1
+        if vram_mb < 16384:
+            return min(requested_value, 2)
+        return min(requested_value, 4)
+    return min(requested_value, 2)
+
+
+def normalize_caption_output(
+    value: Any,
+    *,
+    caption_style: str = "natural",
+    output_language: str = "zh",
+    max_tags: int = 128,
+    remove_thinking_tags: bool = True,
+) -> str:
+    """Normalize model output before it is displayed or written to TXT.
+
+    Models occasionally return Markdown fences, an ``答案:`` prefix, repeated
+    phrase tags, or multiple lines despite the requested format.  This helper
+    keeps natural captions readable and canonicalizes phrase/tag output while
+    never inventing content.
+    """
+    text = (
+        strip_thinking_sections(str(value or ""))
+        if remove_thinking_tags
+        else str(value or "").strip()
+    )
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"```(?:text|中文|english|caption|tags)?", "", text, flags=re.I)
+    text = text.replace("```", "")
+    text = text.strip()
+    text = re.sub(
+        r"^\s*(?:答案|输出|标注结果|caption|tags?|result)\s*[:：]\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+    if str(caption_style or "").casefold() != "phrases":
+        # Keep paragraph spacing intact; ``\s*`` would consume blank lines
+        # because it also includes newlines.
+        text = re.sub(r"(?m)^[ \t]*[-*•▪▫]+[ \t]*", "", text)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+    separator = ", " if str(output_language or "").casefold() == "en" else "，"
+    pieces = re.split(r"[,，;；|、\n]+", text)
+    unique: list[str] = []
+    seen: set[str] = set()
+    for piece in pieces:
+        cleaned = re.sub(r"^\s*[0-9]+[.)、:]\s*", "", piece)
+        cleaned = cleaned.strip(" \t\"'“”‘’()（）[]【】")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(cleaned)
+        if len(unique) >= max(1, int(max_tags)):
+            break
+    return separator.join(unique)
+
+
+def diagnose_runtime_configuration(
+    *,
+    backend: str,
+    provider_key: str = "",
+    api_key_present: bool = False,
+    api_model: str = "",
+    api_endpoint: str = "",
+    local_runtime: str = "huggingface",
+    local_model_folder: str | Path = "",
+    lmstudio_base_url: str = "",
+    lmstudio_model: str = "",
+    llama_server_path: str | Path = "",
+    llama_model_path: str | Path = "",
+    llama_mmproj_path: str | Path = "",
+    concurrency: Any = 1,
+    context_length: Any = LLAMA_CPP_DEFAULT_CONTEXT_LENGTH,
+    gpu_layers: Any = LLAMA_CPP_DEFAULT_GPU_LAYERS,
+) -> dict[str, Any]:
+    """Validate the selected runtime without sending a generation request."""
+    checks: list[dict[str, Any]] = []
+
+    def add(key: str, label: str, ok: bool, detail: str, severity: str = "error") -> None:
+        checks.append({"key": key, "label": label, "ok": bool(ok), "detail": detail, "severity": severity})
+
+    normalized_backend = str(backend or "api").casefold()
+    if normalized_backend == "api":
+        endpoint = str(api_endpoint or "").strip()
+        add("api_endpoint", "接口地址", endpoint.startswith(("http://", "https://")), endpoint or "未填写接口地址")
+        add("api_model", "模型 ID", bool(str(api_model or "").strip()), str(api_model or "").strip() or "未填写模型 ID")
+        key_required = str(provider_key or "").casefold() != "custom"
+        add(
+            "api_key",
+            "API Key",
+            bool(api_key_present) if key_required else True,
+            "已配置" if api_key_present else ("自定义接口可不填" if not key_required else "未配置 API Key"),
+        )
+    elif normalized_backend == "local":
+        runtime = str(local_runtime or "huggingface").casefold()
+        if runtime == "lmstudio":
+            endpoint = str(lmstudio_base_url or "").strip()
+            add("lmstudio_endpoint", "LM Studio 地址", endpoint.startswith(("http://", "https://")), endpoint or "未填写 Base URL")
+            add("lmstudio_model", "LM Studio 模型", bool(str(lmstudio_model or "").strip()), str(lmstudio_model or "").strip() or "未选择模型")
+        elif runtime == "llamacpp":
+            server = Path(llama_server_path).expanduser()
+            model = Path(llama_model_path).expanduser()
+            mmproj = Path(llama_mmproj_path).expanduser()
+            add("llama_server", "llama-server", server.is_file(), str(server) if server.is_file() else "找不到 llama-server.exe")
+            model_is_gguf = model.is_file() and model.suffix.casefold() == ".gguf"
+            model_is_mmproj = model_is_gguf and is_mmproj_model_path(model)
+            add(
+                "llama_model",
+                "GGUF 主模型",
+                model_is_gguf and not model_is_mmproj,
+                (
+                    "当前文件是 mmproj 视觉投影，不能作为主模型"
+                    if model_is_mmproj
+                    else (str(model) if model_is_gguf else "找不到 GGUF 主模型")
+                ),
+            )
+            mmproj_is_gguf = mmproj.is_file() and mmproj.suffix.casefold() == ".gguf"
+            mmproj_is_projection = mmproj_is_gguf and is_mmproj_model_path(mmproj)
+            add(
+                "llama_mmproj",
+                "mmproj 投影",
+                mmproj_is_projection,
+                (
+                    str(mmproj)
+                    if mmproj_is_projection
+                    else (
+                        "当前文件名不像 mmproj 视觉投影，请选择 mmproj-*.gguf"
+                        if mmproj_is_gguf
+                        else "找不到 mmproj GGUF"
+                    )
+                ),
+            )
+            try:
+                context = int(context_length)
+            except (TypeError, ValueError):
+                context = 0
+            add("llama_context", "上下文长度", 512 <= context <= 131072, str(context_length))
+            try:
+                layers = int(gpu_layers)
+            except (TypeError, ValueError):
+                layers = -999
+            add("llama_gpu_layers", "GPU 层数", -1 <= layers <= 999, str(gpu_layers))
+        else:
+            folder = Path(local_model_folder).expanduser()
+            add("hf_folder", "本地模型目录", folder.is_dir(), str(folder) if folder.is_dir() else "目录不存在")
+            add("hf_config", "config.json", (folder / "config.json").is_file(), "已找到" if (folder / "config.json").is_file() else "缺少 config.json")
+    else:
+        add("backend", "运行后端", False, f"未知后端：{backend}")
+    requested = bounded_int(concurrency, 1, 1, MAX_CONCURRENCY)
+    recommendation = recommended_concurrency(normalized_backend, local_runtime, requested)
+    if normalized_backend == "local" and requested > recommendation:
+        add("concurrency", "并发数", True, f"当前 {requested}，建议 {recommendation}；提高并发会增加显存/内存压力", "warning")
+    else:
+        add("concurrency", "并发数", True, f"当前 {requested}", "info")
+    errors = [item for item in checks if not item["ok"]]
+    warnings = [item for item in checks if item["severity"] == "warning"]
+    return {
+        "ok": not errors,
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+        "recommendation": recommendation,
+    }
+
+
 def version_tuple(value: Any) -> tuple[int, ...]:
     """Return a comparable numeric version without trusting release labels."""
     match = re.search(r"(?<!\d)(\d+(?:\.\d+){0,3})", str(value or ""))
@@ -845,6 +1085,168 @@ def check_latest_release(
         "assets": assets,
         "windows_asset": windows_asset,
     }
+
+
+_CLOUD_APP_MARKER_RE = re.compile(
+    r"(?is)(?:芊熠|打标工作台|qianyi|media[\s_-]*caption|windows[\s_-]*x64|win[\s_-]*x64)"
+    r"[^\d]{0,96}(?:v|ver(?:sion)?[\s:_-]*)?"
+    r"(\d+\.\d+(?:\.\d+){0,2})"
+)
+_CLOUD_VERSION_RE = re.compile(r"(?<!\d)v?(\d+\.\d+(?:\.\d+){1,2})(?!\d)", re.I)
+
+
+def _cloud_page_version(text: str) -> str:
+    """Extract an application version from a cloud share page or manifest.
+
+    Provider pages contain many unrelated library/date versions.  Prefer a
+    version adjacent to an application marker and only fall back to lines that
+    explicitly mention the app/update package, preventing a Quark JS bundle
+    version such as ``4.6.5`` from being reported as an app update.
+    """
+    body = str(text or "")
+    marked = [match.group(1) for match in _CLOUD_APP_MARKER_RE.finditer(body)]
+    if marked:
+        return max(marked, key=version_tuple)
+    lines = re.split(r"[\r\n<>]", body)
+    candidates: list[str] = []
+    for line in lines:
+        if not re.search(
+            r"(?i)(芊熠|打标工作台|qianyi|media[\s_-]*caption|更新|release|windows|win-x64)",
+            line,
+        ):
+            continue
+        candidates.extend(match.group(1) for match in _CLOUD_VERSION_RE.finditer(line))
+    return max(candidates, key=version_tuple) if candidates else ""
+
+
+def _cloud_manifest_payload(payload: Any, source: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a small public JSON update manifest into the app schema."""
+    if not isinstance(payload, dict):
+        return {}
+    nested = payload.get("update")
+    if isinstance(nested, dict):
+        payload = {**payload, **nested}
+    version = str(
+        payload.get("version")
+        or payload.get("tag")
+        or payload.get("tag_name")
+        or ""
+    ).strip()
+    link = str(
+        payload.get("download_url")
+        or payload.get("url")
+        or payload.get("link")
+        or source.get("url")
+        or ""
+    ).strip()
+    return {
+        "version": version,
+        "tag": version or "未知版本",
+        "url": link,
+        "notes": str(payload.get("notes") or payload.get("body") or "").strip(),
+        "published_at": str(payload.get("published_at") or payload.get("date") or "").strip(),
+        "name": str(payload.get("name") or "").strip(),
+        "manifest": True,
+    }
+
+
+def check_cloud_update_source(
+    source: dict[str, Any],
+    transport: "HttpTransport | None" = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Check one public Quark/Baidu share page for a newer app version.
+
+    The checker accepts either a normal share URL or an optional
+    ``manifest_url`` pointing at a public JSON file.  The latter is the most
+    reliable option for providers whose share page is rendered entirely by
+    JavaScript; its minimal format is ``{"version":"3.6.8", "notes":"..."}``.
+    """
+    if not isinstance(source, dict):
+        raise ValueError("网盘更新源配置无效")
+    key = str(source.get("key") or "cloud").strip() or "cloud"
+    label = str(source.get("label") or key).strip() or key
+    share_url = str(source.get("url") or "").strip()
+    manifest_url = str(source.get("manifest_url") or "").strip()
+    request_url = manifest_url or share_url
+    if not request_url.startswith("https://"):
+        raise ValueError("网盘更新地址必须使用 HTTPS")
+    sender = transport or HttpTransport()
+    response = sender.request(
+        "GET",
+        request_url,
+        token=CancellationToken(),
+        api_key="",
+        attempts=1,
+        timeout=timeout,
+        headers={
+            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+            "User-Agent": f"Qianyi-Media-Caption-Tool/{APP_VERSION}",
+        },
+    )
+    text = str(getattr(response, "text", "") or "")
+    result = {
+        "key": key,
+        "label": label,
+        "url": share_url,
+        "manifest_url": manifest_url,
+        "reachable": True,
+        "status": "reachable",
+        "version": "",
+        "tag": "",
+        "is_newer": False,
+        "notes": "",
+        "published_at": "",
+        "name": "",
+        "manifest": bool(manifest_url),
+    }
+    if manifest_url or "json" in str((getattr(response, "headers", {}) or {}).get("Content-Type", "")).casefold():
+        try:
+            normalized = _cloud_manifest_payload(response.json(), source)
+        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+            normalized = {}
+        if normalized:
+            result.update(normalized)
+    if not result["version"]:
+        result["version"] = _cloud_page_version(text)
+        result["tag"] = result["version"]
+    if not result["url"]:
+        result["url"] = share_url
+    result["is_newer"] = is_newer_version(result["version"])
+    if result["version"]:
+        result["status"] = "newer" if result["is_newer"] else "current"
+    else:
+        result["status"] = "reachable_unknown"
+    return result
+
+
+def check_cloud_updates(
+    sources: Iterable[dict[str, Any]] = CLOUD_UPDATE_SOURCES,
+    transport: "HttpTransport | None" = None,
+    timeout: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Check all configured public cloud-drive update sources independently."""
+    results: list[dict[str, Any]] = []
+    for source in sources or ():
+        try:
+            results.append(check_cloud_update_source(source, transport, timeout))
+        except Exception as error:
+            source = source if isinstance(source, dict) else {}
+            results.append({
+                "key": str(source.get("key") or "cloud"),
+                "label": str(source.get("label") or "网盘"),
+                "url": str(source.get("url") or ""),
+                "manifest_url": str(source.get("manifest_url") or ""),
+                "reachable": False,
+                "status": "error",
+                "version": "",
+                "tag": "",
+                "is_newer": False,
+                "notes": "",
+                "published_at": "",
+                "error": str(error),
+            })
+    return results
 
 
 def download_release_asset(
@@ -1898,49 +2300,113 @@ def detect_output_conflicts(paths: Iterable[Path]) -> dict[Path, str]:
     return conflicts
 
 
-def scan_media(folder: Path, mode: str) -> ScanResult:
+def scan_media(
+    folder: Path,
+    mode: str,
+    *,
+    cache_path: Path | None = None,
+) -> ScanResult:
+    """Scan a project without repeatedly decoding unchanged images.
+
+    Directory enumeration is still performed on every scan so newly added or
+    removed files are detected immediately.  When ``cache_path`` is supplied,
+    image readability and TXT health are reused only while size/mtime remain
+    unchanged; a corrupt or stale cache is ignored safely.
+    """
+    folder = Path(folder)
     extensions = IMAGE_EXTENSIONS if mode == "image" else VIDEO_EXTENSIONS
     result = ScanResult()
+    cache_file = Path(cache_path) if cache_path is not None else None
+    cached_entries: dict[str, dict[str, Any]] = {}
+    if cache_file is not None:
+        raw_cache = load_json(cache_file, {})
+        if isinstance(raw_cache, dict) and isinstance(raw_cache.get("entries"), dict):
+            cached_entries = {
+                str(key): value
+                for key, value in raw_cache["entries"].items()
+                if isinstance(value, dict)
+            }
+    next_cache: dict[str, dict[str, Any]] = {}
+
+    def relative_key(path: Path) -> str:
+        try:
+            return str(path.relative_to(folder)).replace("\\", "/").casefold()
+        except ValueError:
+            return str(path).replace("\\", "/").casefold()
+
+    def stat_signature(path: Path) -> list[int] | None:
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return [int(info.st_size), int(info.st_mtime_ns)]
+
     stack = [folder]
     txt_files: list[Path] = []
     all_caption_keys: set[str] = set()
     while stack:
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = os.scandir(current)
         except OSError:
             continue
-        for entry in entries:
-            name = entry.name.casefold()
-            if entry.is_dir(follow_symlinks=False):
-                if name in IGNORED_DIRECTORY_NAMES:
-                    result.ignored_directories += 1
+        with entries:
+            for entry in entries:
+                name = entry.name.casefold()
+                if entry.is_dir(follow_symlinks=False):
+                    if name in IGNORED_DIRECTORY_NAMES:
+                        result.ignored_directories += 1
+                    else:
+                        stack.append(Path(entry.path))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                path = Path(entry.path)
+                suffix = path.suffix.casefold()
+                if suffix == ".txt":
+                    txt_files.append(path)
+                    continue
+                if suffix in ALL_MEDIA_EXTENSIONS:
+                    all_caption_keys.add(str(caption_path_for(path)).casefold())
+                if suffix not in extensions:
+                    continue
+                key = relative_key(path)
+                media_signature = stat_signature(path)
+                caption_path = caption_path_for(path)
+                caption_signature = stat_signature(caption_path)
+                cached = cached_entries.get(key, {})
+                same_media = media_signature is not None and media_signature == cached.get("media_signature")
+                same_caption = caption_signature == cached.get("caption_signature")
+                if same_caption and "caption_usable" in cached:
+                    caption_usable = bool(cached.get("caption_usable"))
                 else:
-                    stack.append(Path(entry.path))
-                continue
-            if not entry.is_file(follow_symlinks=False):
-                continue
-            path = Path(entry.path)
-            suffix = path.suffix.casefold()
-            if suffix == ".txt":
-                txt_files.append(path)
-                continue
-            if suffix in ALL_MEDIA_EXTENSIONS:
-                all_caption_keys.add(str(caption_path_for(path)).casefold())
-            if suffix not in extensions:
-                continue
-            if mode == "image" and not is_readable_image(path) and not has_usable_caption(path):
-                result.unreadable[path] = "图片无法解码"
-            else:
-                result.files.append(path)
+                    caption_usable = has_usable_caption(path)
+                if mode == "image":
+                    if same_media and "readable" in cached:
+                        readable = bool(cached.get("readable"))
+                    else:
+                        readable = is_readable_image(path)
+                else:
+                    readable = True
+                next_cache[key] = {
+                    "media_signature": media_signature,
+                    "caption_signature": caption_signature,
+                    "caption_usable": caption_usable,
+                    "readable": readable,
+                }
+                if mode == "image" and not readable and not caption_usable:
+                    result.unreadable[path] = "图片无法解码"
+                else:
+                    result.files.append(path)
 
     result.conflicts = detect_output_conflicts(result.files)
     result.files.sort(key=lambda item: str(item).casefold())
     for path in result.files:
         caption_path = caption_path_for(path)
+        entry = next_cache.get(relative_key(path), {})
         if not caption_path.is_file():
             result.missing_captions.append(path)
-        elif not has_usable_caption(path):
+        elif not bool(entry.get("caption_usable")):
             result.invalid_captions.append(path)
     result.orphan_captions = sorted(
         (
@@ -1950,6 +2416,17 @@ def scan_media(folder: Path, mode: str) -> ScanResult:
         ),
         key=lambda item: str(item).casefold(),
     )
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                cache_file,
+                {"version": 1, "entries": next_cache},
+            )
+        except OSError:
+            # A read-only project or transient profile issue must never block
+            # scanning; the in-memory result is still complete.
+            pass
     return result
 
 
@@ -1969,13 +2446,37 @@ class CancelledError(RuntimeError):
 class CancellationToken:
     def __init__(self):
         self._event = threading.Event()
+        # Pausing is deliberately separate from cancellation.  A paused task
+        # lets the in-flight request finish, then waits before starting the
+        # next file; this avoids interrupting HTTP/model state mid-generation.
+        self._pause_event = threading.Event()
+        self._pause_event.set()
 
     @property
     def cancelled(self) -> bool:
         return self._event.is_set()
 
+    @property
+    def paused(self) -> bool:
+        return not self._pause_event.is_set() and not self.cancelled
+
     def cancel(self) -> None:
         self._event.set()
+        # Wake a worker that is waiting in a paused state so cancellation is
+        # observed immediately rather than after the next UI interaction.
+        self._pause_event.set()
+
+    def pause(self) -> None:
+        if not self.cancelled:
+            self._pause_event.clear()
+
+    def resume(self) -> None:
+        self._pause_event.set()
+
+    def wait_if_paused(self) -> None:
+        while not self.cancelled and not self._pause_event.wait(0.2):
+            pass
+        self.check()
 
     def check(self) -> None:
         if self.cancelled:
@@ -2779,10 +3280,21 @@ class LlamaCppCaptionClient(CaptionClient):
             raise ValueError("GGUF 主模型文件不存在，请重新选择")
         if self.model_path.suffix.casefold() != ".gguf":
             raise ValueError("GGUF 主模型必须是 .gguf 文件")
+        if is_mmproj_model_path(self.model_path):
+            raise ValueError(
+                "当前选择的 GGUF 是 mmproj 视觉投影文件，不能作为主模型。"
+                "请在“GGUF 主模型”中选择真正的视觉语言主模型，"
+                "并在“mmproj 视觉投影”中单独选择 mmproj 文件。"
+            )
         if not self.mmproj_path.is_file():
             raise ValueError("mmproj 视觉投影文件不存在，请重新选择")
         if self.mmproj_path.suffix.casefold() != ".gguf":
             raise ValueError("mmproj 文件必须是 .gguf 文件")
+        if not is_mmproj_model_path(self.mmproj_path):
+            raise ValueError(
+                "当前选择的视觉投影文件名称不像 mmproj 文件，请选择 mmproj-*.gguf。"
+                "主模型与 mmproj 不能互换。"
+            )
 
     def _server_command(self, port: int) -> list[str]:
         command = [
@@ -2938,13 +3450,14 @@ class LlamaCppCaptionClient(CaptionClient):
             payload["top_k"] = self.sampling["top_k"]
         if self.sampling["seed"] is not None:
             payload["seed"] = self.sampling["seed"]
-        # Qwen-VL chat templates used by current llama.cpp builds accept
+        # Qwen-VL chat templates used by the user's llama.cpp build accept
         # xhigh/medium/low, not OpenAI's none/default values.  ``low`` keeps
-        # the remove-thinking switch useful while avoiding the 500 Jinja
-        # exception that previously made every request look like a model
-        # failure.  Older templates are handled by the compatibility retry.
+        # the remove-thinking switch responsive; ``medium`` preserves a
+        # moderate amount of reasoning without the multi-minute xhigh tail
+        # that can exhaust the client read timeout. Older templates are
+        # handled by the compatibility retry below.
         payload["reasoning_effort"] = (
-            "low" if self.remove_thinking_tags else "xhigh"
+            "low" if self.remove_thinking_tags else "medium"
         )
         return payload
 
@@ -3536,6 +4049,18 @@ class BatchRunner:
     def running(self) -> bool:
         return self._running.is_set()
 
+    @property
+    def paused(self) -> bool:
+        return self.token.paused
+
+    def pause(self) -> None:
+        if self.running:
+            self.token.pause()
+
+    def resume(self) -> None:
+        if self.running:
+            self.token.resume()
+
     def cancel(self) -> None:
         self.token.cancel()
         self.transport.cancel_all()
@@ -3591,6 +4116,9 @@ class BatchRunner:
         enable_mtp = bool(enable_mtp)
         remove_thinking_tags = bool(remove_thinking_tags)
         concurrency = max(1, min(MAX_CONCURRENCY, int(concurrency)))
+        concurrency_recommendation = recommended_concurrency(
+            backend, local_runtime, concurrency
+        )
         local_runtime = (
             local_runtime
             if local_runtime in {"huggingface", "lmstudio", "llamacpp"}
@@ -3629,6 +4157,7 @@ class BatchRunner:
             "output_language": output_language,
             "trigger_word": trigger_word,
             "concurrency": concurrency,
+            "recommended_concurrency": concurrency_recommendation,
             "sampling": (
                 {}
                 if backend == "local" and local_runtime == "lmstudio"
@@ -3684,7 +4213,11 @@ class BatchRunner:
                     with self._media_worker_lock:
                         self._media_worker = None
             if only_paths is None:
-                scan = scan_media(folder, mode)
+                scan = scan_media(
+                    folder,
+                    mode,
+                    cache_path=project_data_path(folder) / "scan-cache.json",
+                )
             else:
                 extensions = IMAGE_EXTENSIONS if mode == "image" else VIDEO_EXTENSIONS
                 scan = ScanResult(files=sorted({
@@ -3786,6 +4319,7 @@ class BatchRunner:
                     self._emit("status", path=path, status="running", detail="正在请求模型")
                     journal.record(path, "running", "正在请求模型")
                     try:
+                        self.token.wait_if_paused()
                         if mode == "video" and worker_capabilities.get("probe"):
                             with self._media_worker_lock:
                                 media_worker = self._media_worker
@@ -3802,6 +4336,14 @@ class BatchRunner:
                                     raise MediaWorkerError("文件中没有可用的视频流")
                         caption = client.caption_image(path, effective_prompt) if mode == "image" else client.caption_video(path, effective_prompt)
                         self.token.check()
+                        caption = normalize_caption_output(
+                            caption,
+                            caption_style=caption_style,
+                            output_language=output_language,
+                            remove_thinking_tags=remove_thinking_tags,
+                        )
+                        if not caption:
+                            raise RuntimeError("模型返回了空结果")
                         caption = prepend_trigger_word(
                             caption,
                             trigger_word,
@@ -3891,6 +4433,56 @@ class BatchRunner:
                 ),
             })
             self._emit("done", status=status, summary=summary, journal_dir=journal.project_dir)
+            return summary
+        except CancelledError:
+            # Cancellation during setup (for example while a local server is
+            # starting) still needs a terminal event so the UI can restore its
+            # controls instead of leaving the task looking hung.
+            summary.elapsed_seconds = max(0.0, time.monotonic() - started)
+            journal.finish("stopped", {
+                "total": summary.total,
+                "success": summary.success,
+                "skipped": summary.skipped,
+                "failed": summary.failed,
+                "cancelled": summary.cancelled,
+                "characters": summary.characters,
+                "elapsed_seconds": summary.elapsed_seconds,
+            })
+            self._emit(
+                "done",
+                status="stopped",
+                summary=summary,
+                journal_dir=journal.project_dir,
+            )
+            return summary
+        except Exception as error:
+            # Initialization/probe failures happen outside the per-file worker
+            # and used to terminate the controller thread silently.  Convert
+            # them into a terminal event and a resumable journal record.
+            detail = str(error) or error.__class__.__name__
+            summary.failed += 1
+            summary.failures.append((Path(folder), detail))
+            summary.elapsed_seconds = max(0.0, time.monotonic() - started)
+            try:
+                journal.log(f"任务初始化失败：{detail}")
+                journal.finish("failed", {
+                    "total": summary.total,
+                    "success": summary.success,
+                    "skipped": summary.skipped,
+                    "failed": summary.failed,
+                    "cancelled": summary.cancelled,
+                    "characters": summary.characters,
+                    "elapsed_seconds": summary.elapsed_seconds,
+                })
+            except Exception:
+                pass
+            self._emit("fatal", error=detail)
+            self._emit(
+                "done",
+                status="failed",
+                summary=summary,
+                journal_dir=journal.project_dir,
+            )
             return summary
         finally:
             close_client = getattr(client, "close", None)

@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?logo=windows)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
 [![Tests](https://img.shields.io/badge/Tests-99%20passed-35B46F)](./tests)
-[![Version](https://img.shields.io/badge/Release-v3.6.7-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
+[![Version](https://img.shields.io/badge/Release-v3.6.8-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
 
 > 公开仓库与 Release 已清空 API Key、自定义接口值、用户提示词和提示词预设。用户在软件内填写的密钥使用 Windows DPAPI 分平台加密，只保存在当前 Windows 账户的本地应用目录。
 
@@ -161,7 +161,7 @@ dataset/
 - 媒体 Worker 只绑定 `127.0.0.1` 随机端口，认证令牌通过子进程环境传递，不写入配置文件；输入和输出必须位于本次任务授权目录。
 - 每日自动备份只包含设置和项目元数据，默认排除所有 DPAPI 凭据文件；诊断包进一步移除密钥字段、完整标签正文和媒体内容。
 - “删除项目”只删除应用自身的项目元数据，绝不递归删除媒体目录。
-- 默认在真实启动后异步访问 GitHub 公共 Releases API 检查版本，不发送 API Key、项目路径或任何用户数据；可在平台设置中关闭。
+- 默认在真实启动后异步访问 GitHub 公共 Releases API 以及夸克/百度网盘公开分享页检查版本，不发送 API Key、项目路径或任何用户数据；可在平台设置中关闭。网盘页面可在标题或文件名中标注版本，亦可使用公开 JSON 更新清单。
 - 用户确认后，软件从官方 GitHub Release 下载 Windows EXE/ZIP，校验体积、ZIP 完整性、EXE 格式和 Release SHA-256（如提供），退出后由独立更新器覆盖并重启。
 - 独立更新器会切断旧 PyInstaller `_MEI` 运行环境，并等待旧版单文件进程完成清理，避免立即升级后出现 `python312.dll` 加载失败。
 - 自动更新不会删除 API Key、项目记录或数据集；源码运行模式不会覆盖 Python 环境。
@@ -240,7 +240,7 @@ python -m venv .venv312
 ## 构建 Windows EXE
 
 ```powershell
-.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.7.spec
+.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.8.spec
 ```
 
 构建配置只收集运行所需代码与视觉资源，不打入 API Key、用户设置、项目记录或本地模型权重。如果存在 `assets/media/`，构建时会一并收集 FFmpeg 媒体组件。
@@ -256,7 +256,7 @@ python -m venv .venv312
 ├── media_caption_core.py         # 扫描、模型路由、HTTP、日志与批任务
 ├── media_caption_worker.py       # 按需媒体 Worker、安全通信与 FFmpeg 接口
 ├── media_caption_tool_v3.py      # Tkinter 桌面工作台
-├── MediaCaptionTool-3.6.7.spec   # PyInstaller 单文件构建
+├── MediaCaptionTool-3.6.8.spec   # PyInstaller 单文件构建
 ├── CHANGELOG.md                  # 每次公开版本的完整更新记录
 ├── SECURITY.md                   # 凭据、模板、本地数据与发布边界
 ├── requirements.txt              # 基础依赖

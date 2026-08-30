@@ -286,10 +286,51 @@ class MediaEngine:
         frame_count = max(1, min(32, int(payload.get("frame_count") or 8)))
         max_width = max(256, min(4096, int(payload.get("max_width") or 1280)))
         quality = max(2, min(31, int(payload.get("quality") or 3)))
+        strategy = str(payload.get("strategy") or "uniform").casefold()
+        if strategy not in {"uniform", "smart"}:
+            strategy = "uniform"
         probe = self.probe({"path": str(source)})
         duration = max(0.1, float(probe.get("duration") or 0.1))
         fps = min(8.0, max(0.001, frame_count / duration))
+        scale_filter = (
+            f"scale='min({max_width},iw)':-2:force_original_aspect_ratio=decrease"
+        )
         output_pattern = output_dir / "frame-%03d.jpg"
+        if strategy == "smart":
+            # Scene-change sampling is used for previews/timelines only.  It
+            # favours representative cuts while retaining a uniform fallback
+            # for static footage where the detector finds too few frames.
+            smart_pattern = output_dir / "frame-smart-%03d.jpg"
+            self._run(
+                [
+                    str(self.ffmpeg),
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-vf",
+                    f"select='eq(n,0)+gt(scene,0.12)',{scale_filter}",
+                    "-vsync",
+                    "vfr",
+                    "-frames:v",
+                    str(frame_count),
+                    "-q:v",
+                    str(quality),
+                    str(smart_pattern),
+                ],
+                timeout=max(60.0, min(900.0, duration * 2.0)),
+            )
+            smart_frames = sorted(output_dir.glob("frame-smart-*.jpg"))[:frame_count]
+            if len(smart_frames) >= min(2, frame_count):
+                return {
+                    "frames": [str(path) for path in smart_frames],
+                    "duration": duration,
+                    "strategy": "smart",
+                }
+            for path in smart_frames:
+                path.unlink(missing_ok=True)
         self._run(
             [
                 str(self.ffmpeg),
@@ -300,7 +341,7 @@ class MediaEngine:
                 "-i",
                 str(source),
                 "-vf",
-                f"fps={fps:.8f},scale='min({max_width},iw)':-2:force_original_aspect_ratio=decrease",
+                f"fps={fps:.8f},{scale_filter}",
                 "-frames:v",
                 str(frame_count),
                 "-q:v",
@@ -315,6 +356,7 @@ class MediaEngine:
         return {
             "frames": [str(path) for path in frames],
             "duration": duration,
+            "strategy": "uniform",
         }
 
     def trim_video(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -705,6 +747,8 @@ class MediaWorkerController:
         frame_count: int = 8,
         max_width: int = 1280,
         timeout: float = 900.0,
+        *,
+        strategy: str = "uniform",
     ) -> list[Path]:
         result = self.request(
             "/extract-frames",
@@ -713,6 +757,7 @@ class MediaWorkerController:
                 "output_dir": str(output_dir),
                 "frame_count": frame_count,
                 "max_width": max_width,
+                "strategy": strategy,
             },
             timeout=timeout,
         )

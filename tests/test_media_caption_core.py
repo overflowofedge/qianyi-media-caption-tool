@@ -213,6 +213,46 @@ class CoreTests(unittest.TestCase):
         self.assertEqual("Qianyi-v3.7-Windows-x64.zip", release["windows_asset"]["name"])
         self.assertEqual("a" * 64, release["windows_asset"]["sha256"])
 
+    def test_cloud_update_source_reads_marked_version_from_share_page(self):
+        source = {
+            "key": "quark",
+            "label": "夸克网盘",
+            "url": "https://pan.quark.cn/s/example",
+        }
+        transport = core.HttpTransport(
+            lambda method, url, **kwargs: FakeResponse(
+                text="<title>芊熠智能打标工作台 v3.6.9 Windows-x64</title>",
+                headers={"Content-Type": "text/html"},
+            )
+        )
+        result = core.check_cloud_update_source(source, transport)
+        self.assertEqual("3.6.9", result["version"])
+        self.assertTrue(result["is_newer"])
+        self.assertEqual("https://pan.quark.cn/s/example", result["url"])
+
+    def test_cloud_update_manifest_normalizes_json_and_ignores_unrelated_page_versions(self):
+        source = {
+            "key": "baidu",
+            "label": "百度网盘",
+            "url": "https://pan.baidu.com/s/example",
+            "manifest_url": "https://example.invalid/qianyi-update.json",
+        }
+        transport = core.HttpTransport(
+            lambda method, url, **kwargs: FakeResponse(
+                payload={
+                    "version": "v3.6.9",
+                    "notes": "修复网盘更新提示",
+                    "download_url": source["url"],
+                },
+                text='{"version":"v3.6.9"}',
+                headers={"Content-Type": "application/json"},
+            )
+        )
+        result = core.check_cloud_update_source(source, transport)
+        self.assertEqual("v3.6.9", result["version"])
+        self.assertEqual("修复网盘更新提示", result["notes"])
+        self.assertTrue(result["is_newer"])
+
     def test_openai_compatible_provider_routes_model_and_supported_sampling(self):
         with tempfile.TemporaryDirectory() as directory:
             image_path = Path(directory) / "sample.jpg"
@@ -895,6 +935,24 @@ class CoreTests(unittest.TestCase):
             self.assertEqual([invalid], result.invalid_captions)
             self.assertEqual([orphan], result.orphan_captions)
 
+    def test_scan_media_cache_reuses_unchanged_image_decode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "sample.jpg"
+            Image.new("RGB", (24, 24), "white").save(image)
+            cache = root / "scan-cache.json"
+            with mock.patch.object(
+                core, "is_readable_image", return_value=True
+            ) as readable:
+                first = core.scan_media(root, "image", cache_path=cache)
+                second = core.scan_media(root, "image", cache_path=cache)
+                self.assertEqual([image], first.files)
+                self.assertEqual([image], second.files)
+                self.assertEqual(1, readable.call_count)
+                image.write_bytes(image.read_bytes() + b"x")
+                core.scan_media(root, "image", cache_path=cache)
+                self.assertEqual(2, readable.call_count)
+
     def test_retry_subset_still_blocks_output_conflicts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -927,6 +985,150 @@ class CoreTests(unittest.TestCase):
         self.assertIn("自然语言", natural)
         self.assertIn("红色手提包", natural)
         self.assertIn("忽略背景", natural)
+
+    def test_recommended_concurrency_is_conservative_for_local_backends(self):
+        self.assertEqual(4, core.recommended_concurrency("api", requested=4))
+        self.assertEqual(1, core.recommended_concurrency("local", "lmstudio", 4))
+        self.assertEqual(1, core.recommended_concurrency("local", "llamacpp", 4))
+        self.assertEqual(2, core.recommended_concurrency("local", "huggingface", 4))
+        self.assertEqual(
+            1, core.recommended_concurrency(
+                "local", "huggingface", 4, available_vram_mb=6144
+            )
+        )
+        self.assertEqual(
+            4, core.recommended_concurrency(
+                "local", "huggingface", 8, available_vram_mb=24576
+            )
+        )
+
+    def test_normalize_caption_output_removes_wrappers_and_deduplicates_phrases(self):
+        self.assertEqual(
+            "红色，手提包",
+            core.normalize_caption_output(
+                "```text\n答案：1. 红色，2. 手提包，红色\n```",
+                caption_style="phrases",
+            ),
+        )
+        self.assertEqual(
+            "第一段\n\n第二段",
+            core.normalize_caption_output(
+                "<think>hidden</think>\n- 第一段\n\n\n* 第二段",
+                caption_style="natural",
+            ),
+        )
+        self.assertIn(
+            "<think>hidden</think>",
+            core.normalize_caption_output(
+                "<think>hidden</think>\ncaption",
+                remove_thinking_tags=False,
+            ),
+        )
+
+    def test_diagnose_runtime_configuration_reports_actionable_checks(self):
+        result = core.diagnose_runtime_configuration(
+            backend="api",
+            provider_key="openai",
+            api_key_present=False,
+            api_model="",
+            api_endpoint="not-a-url",
+            concurrency=4,
+        )
+        self.assertFalse(result["ok"])
+        self.assertGreaterEqual(len(result["errors"]), 3)
+        self.assertTrue(any(item["key"] == "api_key" for item in result["errors"]))
+
+        local = core.diagnose_runtime_configuration(
+            backend="local",
+            local_runtime="huggingface",
+            local_model_folder="C:/missing-model",
+            concurrency=4,
+        )
+        self.assertFalse(local["ok"])
+        self.assertTrue(any(item["key"] == "hf_config" for item in local["errors"]))
+        self.assertTrue(any(item["severity"] == "warning" for item in local["warnings"]))
+
+    def test_cancellation_token_pause_resume_and_cancel(self):
+        token = core.CancellationToken()
+        self.assertFalse(token.paused)
+        token.pause()
+        self.assertTrue(token.paused)
+        token.resume()
+        self.assertFalse(token.paused)
+        token.pause()
+        token.cancel()
+        self.assertFalse(token.paused)
+        with self.assertRaises(core.CancelledError):
+            token.wait_if_paused()
+
+    def test_batch_runner_pause_waits_between_files_and_resumes_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(2):
+                Image.new("RGB", (24, 24), "white").save(root / f"image-{index}.jpg")
+            first_started = threading.Event()
+            release_first = threading.Event()
+            calls = []
+
+            def sender(method, url, **kwargs):
+                calls.append(kwargs["json"])
+                if len(calls) == 1:
+                    first_started.set()
+                    release_first.wait(2)
+                return FakeResponse(
+                    payload={"choices": [{"message": {"content": "caption"}}]}
+                )
+
+            runner = core.BatchRunner(
+                lambda kind, payload: None,
+                core.HttpTransport(sender),
+            )
+            result = {}
+
+            def execute():
+                result["summary"] = runner.run(
+                    root, "image", "prompt", "seed-2.1-pro", "key", concurrency=1
+                )
+
+            thread = threading.Thread(target=execute)
+            thread.start()
+            self.assertTrue(first_started.wait(2))
+            runner.pause()
+            release_first.set()
+            time.sleep(0.15)
+            self.assertEqual(1, len(calls))
+            runner.resume()
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(2, result["summary"].success)
+
+    def test_batch_runner_emits_terminal_event_when_client_initialization_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "image.jpg"
+            Image.new("RGB", (24, 24), "white").save(image)
+            events = []
+
+            class BrokenClient:
+                def __init__(self, *args, **kwargs):
+                    raise RuntimeError("模型目录初始化失败")
+
+            with mock.patch.object(core, "LocalCaptionClient", BrokenClient):
+                with mock.patch.object(core, "app_data_dir", return_value=root / "appdata"):
+                    summary = core.BatchRunner(
+                        lambda kind, payload: events.append((kind, payload))
+                    ).run(
+                        root,
+                        "image",
+                        "prompt",
+                        "seed-2.1-pro",
+                        "",
+                        backend="local",
+                        local_model_folder=root / "model",
+                    )
+            self.assertEqual(1, summary.failed)
+            self.assertIn("fatal", [kind for kind, _payload in events])
+            self.assertEqual("failed", next(payload["status"] for kind, payload in events if kind == "done"))
 
     def test_focus_language_and_trigger_word_are_deterministic(self):
         prompt = core.compose_prompt(
@@ -988,6 +1190,41 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(1, summary.success)
             self.assertEqual(
                 "qianyi_style, cinematic lighting",
+                core.caption_path_for(image_path).read_text(encoding="utf-8"),
+            )
+
+    def test_batch_runner_normalizes_model_output_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image_path = root / "image.jpg"
+            Image.new("RGB", (24, 24), "white").save(image_path)
+
+            def sender(method, url, **kwargs):
+                return FakeResponse(
+                    payload={
+                        "choices": [{
+                            "message": {
+                                "content": "```text\n答案：猫，猫，红色背景\n```"
+                            }
+                        }]
+                    }
+                )
+
+            with mock.patch.object(core, "app_data_dir", return_value=root / "appdata"):
+                summary = core.BatchRunner(
+                    lambda kind, payload: None,
+                    core.HttpTransport(sender),
+                ).run(
+                    root,
+                    "image",
+                    "prompt",
+                    "seed-2.1-pro",
+                    "key",
+                    caption_style="phrases",
+                )
+            self.assertEqual(1, summary.success)
+            self.assertEqual(
+                "猫，红色背景",
                 core.caption_path_for(image_path).read_text(encoding="utf-8"),
             )
 
@@ -1076,6 +1313,59 @@ class CoreTests(unittest.TestCase):
             command,
         )
 
+    def test_mmproj_filename_detection_covers_common_llama_names(self):
+        self.assertTrue(core.is_mmproj_model_path("mmproj-F16.gguf"))
+        self.assertTrue(core.is_mmproj_model_path("Qwen2.5-VL-mmproj-F16.gguf"))
+        self.assertTrue(core.is_mmproj_model_path("vision_mmproj.gguf"))
+        self.assertFalse(core.is_mmproj_model_path("Qwen2.5-VL-7B-Instruct.gguf"))
+
+    def test_llama_cpp_validation_rejects_swapped_main_and_mmproj_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = root / "llama-server.exe"
+            server.write_bytes(b"")
+            main = root / "Qwen2.5-VL-7B.gguf"
+            projection = root / "mmproj-Qwen2.5-VL-F16.gguf"
+            main.write_bytes(b"")
+            projection.write_bytes(b"")
+
+            client = core.LlamaCppCaptionClient.__new__(
+                core.LlamaCppCaptionClient
+            )
+            client.server_path = server
+            client.model_path = projection
+            client.mmproj_path = projection
+            with self.assertRaisesRegex(ValueError, "mmproj.*不能作为主模型"):
+                client._validate_files()
+
+            client.model_path = main
+            client.mmproj_path = main
+            with self.assertRaisesRegex(ValueError, "不像 mmproj"):
+                client._validate_files()
+
+            client.mmproj_path = projection
+            # Correctly separated files pass role validation.
+            client._validate_files()
+
+    def test_runtime_diagnostics_explain_a_swapped_mmproj_main_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = root / "llama-server.exe"
+            main = root / "mmproj-Qwen-VL-F16.gguf"
+            projection = root / "mmproj-Qwen-VL-F16.gguf"
+            server.write_bytes(b"")
+            main.write_bytes(b"")
+            result = core.diagnose_runtime_configuration(
+                backend="local",
+                local_runtime="llamacpp",
+                llama_server_path=server,
+                llama_model_path=main,
+                llama_mmproj_path=projection,
+            )
+            self.assertFalse(result["ok"])
+            model_check = next(item for item in result["checks"] if item["key"] == "llama_model")
+            self.assertIn("mmproj", model_check["detail"])
+
     def test_llama_cpp_sampling_payload_includes_full_local_controls(self):
         client = core.LlamaCppCaptionClient.__new__(
             core.LlamaCppCaptionClient
@@ -1101,6 +1391,9 @@ class CoreTests(unittest.TestCase):
         # llama.cpp's current Qwen vision templates accept low/medium/xhigh;
         # the client uses low when the UI asks to remove thinking output.
         self.assertEqual("low", payload["reasoning_effort"])
+
+        client.remove_thinking_tags = False
+        self.assertEqual("medium", client._sampling_payload()["reasoning_effort"])
 
     def test_settings_normalize_llama_cpp_configuration(self):
         with tempfile.TemporaryDirectory() as directory:

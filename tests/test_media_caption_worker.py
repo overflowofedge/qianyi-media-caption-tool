@@ -94,6 +94,49 @@ class MediaWorkerTests(unittest.TestCase):
             self.assertIn("aac", arguments)
             self.assertTrue(output.is_file())
 
+    def test_smart_frame_sampling_prefers_scene_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"video")
+            output = root / "frames"
+            engine = worker.MediaEngine([root])
+            engine.ffmpeg = Path("ffmpeg")
+            engine.ffprobe = Path("ffprobe")
+
+            def run(arguments, timeout):
+                pattern = Path(arguments[-1])
+                pattern.parent.mkdir(parents=True, exist_ok=True)
+                for index in range(2):
+                    pattern.with_name(pattern.name.replace("%03d", f"{index + 1:03d}")).write_bytes(b"jpg")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(
+                    engine,
+                    "probe",
+                    return_value={"duration": 10.0, "video_streams": [{}]},
+                ),
+                mock.patch.object(engine, "_run", side_effect=run) as execute,
+            ):
+                result = engine.extract_frames(
+                    {
+                        "path": str(source),
+                        "output_dir": str(output),
+                        "frame_count": 6,
+                        "strategy": "smart",
+                    }
+                )
+            self.assertEqual("smart", result["strategy"])
+            arguments = execute.call_args.args[0]
+            self.assertTrue(
+                any(
+                    "select='eq(n,0)+gt(scene,0.12)'" in str(value)
+                    for value in arguments
+                )
+            )
+            self.assertEqual(2, len(result["frames"]))
+
     def test_controller_uses_random_loopback_port_and_stops_cleanly(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = worker.MediaWorkerController([Path(directory)])

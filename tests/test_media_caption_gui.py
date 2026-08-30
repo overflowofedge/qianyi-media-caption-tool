@@ -1152,6 +1152,41 @@ class GuiTests(unittest.TestCase):
                 root.update_idletasks()
                 app.close()
 
+    def test_single_reverse_embeds_shared_platform_inspector(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = tk.Tk()
+            app = gui.CaptionApp(
+                root, self._store(Path(directory)), show_splash=False
+            )
+            try:
+                root.update_idletasks()
+                self.assertTrue(app.single_settings_canvas.winfo_exists())
+                self.assertTrue(app.single_settings_scrollbar.winfo_exists())
+                self.assertTrue(app.single_sampling_save_button.winfo_exists())
+
+                app.single_compact_provider_box.set(core.API_PROVIDERS["custom"].label)
+                app.single_compact_provider_box.event_generate("<<ComboboxSelected>>")
+                root.update_idletasks()
+                self.assertEqual(core.API_PROVIDERS["custom"].label, app.provider_label_var.get())
+
+                app.backend_var.set("local")
+                app._backend_changed()
+                root.update_idletasks()
+                self.assertEqual("disabled", str(app.single_compact_provider_box.cget("state")))
+                self.assertEqual("normal", str(app.single_compact_local_model_entry.cget("state")))
+
+                app.local_runtime_label_var.set("llama.cpp 原生 GGUF")
+                app._single_local_runtime_changed()
+                root.update_idletasks()
+                self.assertEqual(
+                    "llama.cpp 原生 GGUF",
+                    app.single_compact_runtime_box.get(),
+                )
+                self.assertGreater(app.single_settings_content.winfo_reqheight(), app.single_settings_canvas.winfo_height())
+            finally:
+                root.update_idletasks()
+                app.close()
+
     def test_single_media_editor_loads_tracks_and_constrains_manual_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             root_path = Path(directory)
