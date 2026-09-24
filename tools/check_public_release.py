@@ -52,7 +52,13 @@ def iter_public_files():
     for path in ROOT.rglob("*"):
         if not path.is_file():
             continue
-        if any(part in IGNORED_DIRECTORIES for part in path.parts):
+        if any(
+            part in IGNORED_DIRECTORIES
+            or part.startswith("build-")
+            or part.startswith("dist-")
+            or part.startswith("发布包-")
+            for part in path.parts
+        ):
             continue
         yield path
 

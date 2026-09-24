@@ -49,7 +49,7 @@
 | 画布优先导航 | 顶部固定显示项目中心、图像打标、视频反推、单次反推和系统说明；平台设置与采样参数集中在工作区左侧，中央素材画布不再被低频参数挤占。 |
 | 视频反推入口 | 视频任务拥有独立顶栏入口和任务状态，继续复用可靠的扫描、批处理、停止与恢复主线。 |
 | 独立单次反推 | 无需创建项目即可拖入、上传或粘贴一张图片；音视频可在内嵌编辑器中手工选择起止位置、预览、仅保存或截取后反推。单次结果可编辑、复制和另存，不改写当前批量项目。 |
-| 折叠采样面板 | 任务设置中可展开 Max Tokens、Temperature、Top P、Top K、频率/存在惩罚和 Seed，并提供稳定、平衡、创意三组预设。 |
+| 分层采样面板 | 非 LM Studio 路径提供基础采样与质量/重复控制：Max Tokens、Temperature、Top P、Top K、Min P、重复惩罚、频率/存在惩罚和 Seed，并提供稳定、平衡、创意三组预设；每项参数悬停可查看解释与建议。 |
 | 安全滚轮交互 | 关闭状态的下拉框与数值框不响应滚轮改值；滚轮继续用于右侧设置区或已展开选项列表的浏览。 |
 | 双模式检查器 | 右侧在当前素材和任务设置间切换；当前素材内集中复核标注结果、提示词和运行日志。 |
 | 固定任务栏 | 开始、停止、重试、处理选中、批处理、导出、进度和统计始终固定在窗口底部。 |
@@ -108,8 +108,18 @@ dataset/
 - 生成请求不自动重试，避免网络超时后重复计费；失败项由用户明确触发重试。
 - 支持中止，网络退避可取消，未开始的队列项会标记为已取消。
 - 每个成功结果先原子写入 TXT，再更新项目状态，意外退出时已完成结果仍然保留。
-- 所有等待项都会写入项目状态；程序异常退出后，项目中心显示“上次意外中断”，可点击“恢复未完成”继续失败、取消和未开始素材。
+- 小型任务的等待项会写入项目状态；超大任务使用扫描结果和追加式事件日志记录，程序异常退出后，项目中心显示“上次意外中断”，可点击“恢复未完成”继续失败、取消和未开始素材。
 - 可为所有有效结果补写训练触发词，重复执行不会重复添加。
+
+#### 大批量运行方案（数万至几十万张）
+
+- 任务采用“扫描 → 有界快照 → 追加式事件日志 → 原子 TXT”的链路。`state.json` 只保留最近的有限条目，完整历史保存在 JSONL 中，项目规模扩大不会让每次检查点越来越慢。
+- API 请求使用线程级 HTTP 连接复用；界面进度和日志按节奏刷新，不会因为几十万条状态事件把 Tk 主线程或事件队列撑满。
+- 结果表格采用保护性显示上限（默认 2,000 行），缩略图分页仍覆盖全部素材；配合搜索或状态筛选可查看完整范围，避免 Tk 一次创建几十万行控件。
+- 任务中断后优先点击“恢复未完成”，程序会同时检查现有 TXT 和事件日志，避免漏掉最后一次尚未写入快照的文件。
+- 推荐先用 1–3 并发跑 100–300 张样本，确认提示词、图片压缩和输出质量后再逐步提高；外部 API 遇到 429 时降低并发，本地视觉模型则以显存稳定为准。
+- 长任务建议保持“跳过已有 TXT”开启，并按 1–5 万张为一个项目目录或阶段目录管理；这样便于复核、失败重试和按阶段统计，不影响同名 TXT 的覆盖规则。
+- 火山 Coding Plan 的图片打标建议从 `Max Tokens 768 / Temperature 0.2 / Top P 0.9 / 关闭思考` 开始；详细自然语言描述再将 Max Tokens 调到 1024。
 
 ### 视频与采样
 
@@ -120,7 +130,7 @@ dataset/
 - 视频任务按需启动独立媒体 Worker。检测到 FFprobe 时会先验证视频流和容器完整性；没有媒体工具时安全降级为平台原生视频输入。
 - Worker 已提供 FFmpeg 抽帧和单声道 16 kHz WAV 音频提取接口，为后续本地视频模型与语音理解能力预留统一引擎。
 - 请求层根据平台能力过滤采样字段。例如 OpenAI 不发送 `top_k`，避免因不支持的参数导致整批失败。
-- 本地 Hugging Face 后端使用工作台内的 Max Tokens、Temperature、Top P、Top K 和 Seed；LM Studio 沿用服务端的 Temperature、Top P 和 Seed，工作台仅附加 768-token 打标输出安全上限，保留思考时上限为 1536 tokens。
+- Hugging Face 与 llama.cpp 使用工作台内的 Max Tokens、Temperature、Top P、Top K、Min P、重复惩罚、频率/存在惩罚和 Seed；外部 API 按供应商能力发送对应数值。LM Studio 沿用服务端的采样设置，工作台仅附加 768-token 打标输出安全上限，保留思考时上限为 1536 tokens。
 
 ### 复核与整理
 
@@ -133,7 +143,7 @@ dataset/
 
 | API 平台 | 默认模型 | 接口 |
 | --- | --- | --- |
-| 火山引擎 | 豆包 Seed 系列 | 按模型自动选择 Coding Plan 或标准接口 |
+| 火山引擎 | 豆包 Seed 系列 | 按模型和到期日期自动选择 Coding Plan 或标准接口 |
 | OpenAI | `gpt-5.6-terra` | `https://api.openai.com/v1/chat/completions` |
 | Google | `gemini-3.7-flash` | Google OpenAI 兼容接口 |
 | 月之暗面 | `kimi-k3` | Moonshot OpenAI 兼容接口 |
@@ -143,11 +153,17 @@ dataset/
 
 | 界面模型 | 模型 ID | 请求地址 | 用量标签 |
 | --- | --- | --- | --- |
+| 豆包 Seed 2.1 Pro | `doubao-seed-2-1-pro-260915` | `/api/coding/v3/chat/completions` | Coding Plan |
+| 豆包 Seed 2.1 Lite | `doubao-seed-2-1-lite-260915` | `/api/coding/v3/chat/completions`，2026-10-09 起 `/api/v3/chat/completions` | Coding Plan，10月9日迁移 |
+| 豆包 Seed 2.0 Lite | `doubao-seed-2-0-lite-260428` | `/api/coding/v3/chat/completions`，2026-10-09 起 `/api/v3/chat/completions` | Coding Plan，10月9日迁移 |
 | 豆包 Seed 2.1 Turbo | `doubao-seed-2-1-turbo-260628` | `/api/coding/v3/chat/completions` | Coding Plan |
 | MiniMax M3 | `MiniMax-M3` | `/api/coding/v3/chat/completions` | Coding Plan |
 | 豆包 Seed 1.6 Vision | `doubao-seed-1-6-251015` | `/api/coding/v3/chat/completions` | Coding Plan |
-| 豆包 Seed 2.1 Pro | `doubao-seed-2-1-pro-260628` | `/api/v3/chat/completions` | 按量计费 |
 | 豆包 Seed 2.0 Pro | `doubao-seed-2-0-pro-260215` | `/api/v3/chat/completions` | 按量计费 |
+
+火山引擎的两个根地址由程序内置，不需要用户填写：Coding Plan 使用
+`https://ark.cn-beijing.volces.com/api/coding/v3`，标准推理使用
+`https://ark.cn-beijing.volces.com/api/v3`。Lite 模型在 2026 年 10 月 9 日起自动改走标准地址，避免继续请求已下线的 Coding Plan 路由。
 
 ## 安全与隐私
 

@@ -63,12 +63,17 @@ CLOUD_UPDATE_SOURCES = (
         "url": "https://pan.baidu.com/s/1fyEl7vIH8N3wPx7YmZertg",
     },
 )
-CODING_CHAT_URL = "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions"
-STANDARD_CHAT_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
-FILES_URL = "https://ark.cn-beijing.volces.com/api/v3/files"
-RESPONSES_URL = "https://ark.cn-beijing.volces.com/api/v3/responses"
+# Keep the two public Ark roots separate.  Coding Plan uses a different
+# service prefix from standard online inference; model options below select
+# the appropriate root and can switch to the standard root after a plan ends.
+CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
+STANDARD_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+CODING_CHAT_URL = f"{CODING_BASE_URL}/chat/completions"
+STANDARD_CHAT_URL = f"{STANDARD_BASE_URL}/chat/completions"
+FILES_URL = f"{STANDARD_BASE_URL}/files"
+RESPONSES_URL = f"{STANDARD_BASE_URL}/responses"
 PROVIDER_TEST_URLS = {
-    "volcengine": "https://ark.cn-beijing.volces.com/api/v3/models",
+    "volcengine": f"{STANDARD_BASE_URL}/models",
     "openai": "https://api.openai.com/v1/models",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai/models",
     "moonshot": "https://api.moonshot.cn/v1/models",
@@ -110,6 +115,12 @@ RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 VIDEO_CHAT_LIMIT = 20 * 1024 * 1024
 VIDEO_UPLOAD_LIMIT = 512 * 1024 * 1024
 MAX_CONCURRENCY = 10
+# Large projects must not rewrite an ever-growing JSON object for every
+# checkpoint.  The complete per-file history remains in the append-only JSONL
+# journal; state.json keeps a bounded recent snapshot for fast UI inspection
+# and backwards compatibility with older projects.
+JOURNAL_STATE_ITEM_LIMIT = 4096
+JOURNAL_FLUSH_RECORDS = 512
 LMSTUDIO_CAPTION_TOKEN_LIMIT = 768
 LMSTUDIO_REASONING_TOKEN_LIMIT = 1536
 LMSTUDIO_READ_TIMEOUT = 600
@@ -126,6 +137,7 @@ LLAMA_CPP_IMAGE_MAX_DIMENSION = 1280
 LLAMA_CPP_IMAGE_SIZE_LIMIT = 512 * 1024
 HEIF_DECODE_LOCK = threading.Lock()
 SEED_2_0_PLAN_END_DATE = date(2026, 8, 8)
+SEED_2_LITE_PLAN_END_DATE = date(2026, 10, 9)
 
 
 def is_mmproj_model_path(path: str | Path) -> bool:
@@ -202,7 +214,27 @@ MODELS = {
     "seed-2.1-pro": ModelOption(
         "seed-2.1-pro",
         "豆包 Seed 2.1 Pro",
-        "doubao-seed-2-1-pro-260628",
+        "doubao-seed-2-1-pro-260915",
+        CODING_CHAT_URL,
+        "Coding Plan",
+    ),
+    "seed-2.1-lite": ModelOption(
+        "seed-2.1-lite",
+        "豆包 Seed 2.1 Lite",
+        "doubao-seed-2-1-lite-260915",
+        CODING_CHAT_URL,
+        "Coding Plan（10月9日迁移）",
+        SEED_2_LITE_PLAN_END_DATE,
+        STANDARD_CHAT_URL,
+        "按量计费",
+    ),
+    "seed-2.0-lite": ModelOption(
+        "seed-2.0-lite",
+        "豆包 Seed 2.0 Lite",
+        "doubao-seed-2-0-lite-260428",
+        CODING_CHAT_URL,
+        "Coding Plan（10月9日迁移）",
+        SEED_2_LITE_PLAN_END_DATE,
         STANDARD_CHAT_URL,
         "按量计费",
     ),
@@ -369,7 +401,8 @@ API_PROVIDERS = {
         "由服务商决定",
         frozenset({
             "max_tokens", "temperature", "top_p", "top_k",
-            "frequency_penalty", "presence_penalty", "seed",
+            "frequency_penalty", "presence_penalty", "repeat_penalty",
+            "min_p", "seed",
         }),
         supports_video=True,
         allows_custom_endpoint=True,
@@ -383,6 +416,10 @@ DEFAULT_SAMPLING = {
     "temperature": 0.2,
     "top_p": 0.9,
     "top_k": 0,
+    # LM Studio-style controls used by the non-LM local runtimes.  A repeat
+    # penalty of 1.0 is neutral; min_p=0 disables the filter.
+    "repeat_penalty": 1.05,
+    "min_p": 0.0,
     "frequency_penalty": 0.0,
     "presence_penalty": 0.0,
     "seed": None,
@@ -407,7 +444,14 @@ def load_json(path: Path, default: Any) -> Any:
         return default
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, durable: bool = True) -> None:
+    """Atomically replace a UTF-8 text file.
+
+    ``durable`` controls the expensive ``fsync``.  Metadata files use the
+    default durable path; per-image TXT output uses an atomic but buffered
+    replace because tens of thousands of individual fsyncs can dominate a
+    batch while still leaving no partially-written caption if the app exits.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(
         f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -416,7 +460,8 @@ def atomic_write_text(path: Path, text: str) -> None:
         with temp.open("w", encoding="utf-8", newline="") as stream:
             stream.write(text)
             stream.flush()
-            os.fsync(stream.fileno())
+            if durable:
+                os.fsync(stream.fileno())
         os.replace(temp, path)
     finally:
         try:
@@ -425,9 +470,17 @@ def atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
+def atomic_write_json(
+    path: Path,
+    payload: Any,
+    *,
+    indent: int | None = 2,
+    durable: bool = True,
+) -> None:
     atomic_write_text(
-        path, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=indent, sort_keys=True),
+        durable=durable,
     )
 
 
@@ -792,6 +845,10 @@ def normalize_sampling(value: Any) -> dict[str, Any]:
         "temperature": bounded_float(source.get("temperature"), 0.2, 0.0, 2.0),
         "top_p": bounded_float(source.get("top_p"), 0.9, 0.0, 1.0),
         "top_k": bounded_int(source.get("top_k"), 0, 0, 500),
+        "repeat_penalty": bounded_float(
+            source.get("repeat_penalty"), 1.05, 0.8, 2.0
+        ),
+        "min_p": bounded_float(source.get("min_p"), 0.0, 0.0, 1.0),
         "frequency_penalty": bounded_float(
             source.get("frequency_penalty"), 0.0, -2.0, 2.0
         ),
@@ -1340,7 +1397,19 @@ def extract_update_executable(asset_path: Path, destination_dir: Path) -> Path:
     return target
 
 
-def provider_models_url(provider_key: str, api_endpoint: str = "") -> str:
+def provider_models_url(
+    provider_key: str,
+    api_endpoint: str = "",
+    model_key: str = "",
+) -> str:
+    if provider_key == DEFAULT_PROVIDER_KEY:
+        # The Volcengine model-list request must use the same service root as
+        # the generation request.  This matters for Coding Plan credentials
+        # and also makes the 2026-10-09 Lite-model migration visible to the
+        # connection check instead of testing a stale standard endpoint.
+        model = MODELS.get(model_key, MODELS[DEFAULT_MODEL_KEY])
+        chat_url = model.chat_url_for()
+        return chat_url.removesuffix("/chat/completions") + "/models"
     if provider_key in PROVIDER_TEST_URLS:
         return PROVIDER_TEST_URLS[provider_key]
     if provider_key != "custom":
@@ -1360,6 +1429,7 @@ def test_provider_connection(
     transport: "HttpTransport | None" = None,
     timeout: float = 10.0,
     api_endpoint: str = "",
+    model_key: str = "",
 ) -> dict[str, Any]:
     """Validate credentials using a non-generating model-list request."""
     secret = str(api_key or "").strip()
@@ -1374,7 +1444,7 @@ def test_provider_connection(
     started = time.monotonic()
     response = (transport or HttpTransport()).request(
         "GET",
-        provider_models_url(provider_key, api_endpoint),
+        provider_models_url(provider_key, api_endpoint, model_key),
         token=CancellationToken(),
         api_key=secret,
         attempts=1,
@@ -2147,7 +2217,9 @@ def write_caption(media_path: Path, caption: str) -> None:
     cleaned = caption.strip()
     if not cleaned:
         raise ValueError("模型返回了空结果")
-    atomic_write_text(caption_path_for(media_path), cleaned)
+    # Keep the replace atomic (no truncated TXT on interruption) without
+    # forcing an expensive disk flush for every image in a large batch.
+    atomic_write_text(caption_path_for(media_path), cleaned, durable=False)
 
 
 def count_output_characters(text: str) -> int:
@@ -2422,6 +2494,8 @@ def scan_media(
             atomic_write_json(
                 cache_file,
                 {"version": 1, "entries": next_cache},
+                indent=None,
+                durable=False,
             )
         except OSError:
             # A read-only project or transient profile issue must never block
@@ -2623,25 +2697,46 @@ class HttpTransport:
         self.sender = sender
         self._sessions: set[requests.Session] = set()
         self._lock = threading.Lock()
+        self._thread_local = threading.local()
+
+    def _session_for_current_thread(self) -> requests.Session:
+        """Return one pooled session per worker thread.
+
+        ``requests.Session`` is not thread-safe, so sharing one session across
+        workers would be unsafe.  Creating a session for every image, however,
+        defeats HTTP keep-alive and adds a TCP/TLS handshake to every request.
+        A thread-local pool gives us both safety and connection reuse.
+        """
+        session = getattr(self._thread_local, "session", None)
+        if session is not None:
+            with self._lock:
+                if session not in self._sessions:
+                    session = None
+        if session is None:
+            session = requests.Session()
+            self._thread_local.session = session
+            with self._lock:
+                self._sessions.add(session)
+        return session
 
     def cancel_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions)
+            self._sessions.clear()
         for session in sessions:
-            session.close()
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close all pooled connections (safe to call more than once)."""
+        self.cancel_all()
 
     def _send(self, method: str, url: str, **kwargs):
         if self.sender is not None:
             return self.sender(method, url, **kwargs)
-        session = requests.Session()
-        with self._lock:
-            self._sessions.add(session)
-        try:
-            return session.request(method, url, **kwargs)
-        finally:
-            with self._lock:
-                self._sessions.discard(session)
-            session.close()
+        return self._session_for_current_thread().request(method, url, **kwargs)
 
     def request(
         self,
@@ -2851,10 +2946,13 @@ class CaptionClient:
             return send_once()
 
     def _chat_url(self) -> str:
-        if self.api_endpoint:
-            return custom_chat_url(self.api_endpoint)
+        # Built-in Volcengine routes are date-aware.  Ignore a stale endpoint
+        # captured by an open GUI session so a plan migration takes effect on
+        # the very next request without requiring the user to reselect a model.
         if self.provider.key == DEFAULT_PROVIDER_KEY:
             return self.model.chat_url_for()
+        if self.api_endpoint:
+            return custom_chat_url(self.api_endpoint)
         if self.provider.allows_custom_endpoint:
             endpoint = custom_chat_url(self.api_endpoint)
             if not endpoint:
@@ -2868,8 +2966,9 @@ class CaptionClient:
             value = self.sampling.get(key)
             if key == "seed" and value is None:
                 continue
-            if key == "top_k" and not value:
-                continue
+            # A supported top_k=0 is an explicit request to disable the
+            # provider's top-k cutoff; omitting it would let a provider's
+            # hidden default take effect instead.
             target_key = (
                 "max_completion_tokens"
                 if self.provider.key == "openai"
@@ -2886,8 +2985,17 @@ class CaptionClient:
 
     def _responses_sampling_payload(self) -> dict[str, Any]:
         payload = {"max_output_tokens": self.sampling["max_tokens"]}
-        for key in ("temperature", "top_p"):
+        for key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+        ):
             if key in self.provider.supported_parameters:
+                if key == "seed" and self.sampling[key] is None:
+                    continue
                 payload[key] = self.sampling[key]
         return payload
 
@@ -3397,25 +3505,44 @@ class LlamaCppCaptionClient(CaptionClient):
             unsupported_fields = (
                 error.status in {400, 422, 500, 501}
                 and unsupported_markers
-                and any(
-                    field in payload
-                    for field in (
-                        "reasoning_effort",
-                        "frequency_penalty",
-                        "presence_penalty",
-                    )
+            )
+            # Some older llama-server builds reject the optional reasoning
+            # hint.  Retry that one compatibility-only field, but never drop
+            # the user's frequency/presence penalties: silently falling back
+            # to different sampling would make the workbench misleading.
+            unsupported_reasoning = (
+                unsupported_fields
+                and "reasoning_effort" in payload
+                and (
+                    "reasoning_effort" in detail
+                    or "reasoning" in detail
                 )
             )
-            if unsupported_fields:
+            if unsupported_reasoning:
                 fallback = dict(payload)
                 fallback.pop("reasoning_effort", None)
-                fallback.pop("frequency_penalty", None)
-                fallback.pop("presence_penalty", None)
                 try:
                     return super()._billable_post(url, fallback, timeout=timeout)
                 except ApiError as fallback_error:
                     error = fallback_error
                     detail = f"{error} {error.body}".casefold()
+            if (
+                unsupported_fields
+                and any(
+                    field in detail
+                    for field in (
+                        "frequency_penalty",
+                        "presence_penalty",
+                        "repeat_penalty",
+                        "min_p",
+                    )
+                )
+            ):
+                raise RuntimeError(
+                    "当前 llama-server 不支持工作区的重复控制参数，"
+                    "为避免静默改变采样结果，未使用兼容降级请求。"
+                    "请升级 llama.cpp 后重试。"
+                ) from error
             if _is_memory_failure(detail):
                 raise RuntimeError(
                     "llama.cpp 推理显存或内存不足，请降低 GPU 层数、上下文长度或并发数"
@@ -3443,11 +3570,15 @@ class LlamaCppCaptionClient(CaptionClient):
             "max_tokens": self.sampling["max_tokens"],
             "temperature": self.sampling["temperature"],
             "top_p": self.sampling["top_p"],
+            "repeat_penalty": self.sampling["repeat_penalty"],
+            "min_p": self.sampling["min_p"],
             "frequency_penalty": self.sampling["frequency_penalty"],
             "presence_penalty": self.sampling["presence_penalty"],
         }
-        if self.sampling["top_k"]:
-            payload["top_k"] = self.sampling["top_k"]
+        # Send zero explicitly: for providers that expose top-k, zero is the
+        # user's deliberate “disabled” value and omitting it would silently
+        # restore the provider's own default cutoff.
+        payload["top_k"] = self.sampling["top_k"]
         if self.sampling["seed"] is not None:
             payload["seed"] = self.sampling["seed"]
         # Qwen-VL chat templates used by the user's llama.cpp build accept
@@ -3524,6 +3655,7 @@ class LocalCaptionClient:
         model_folder: Path,
         token: CancellationToken,
         *,
+        sampling: dict[str, Any] | None = None,
         enable_mtp: bool = False,
         remove_thinking_tags: bool = True,
     ):
@@ -3533,7 +3665,11 @@ class LocalCaptionClient:
         self.model = None
         self.torch = None
         self.device = "cpu"
-        self.sampling = normalize_sampling(None)
+        # Unlike LM Studio, the Hugging Face runtime has no separate model
+        # side sampling profile.  Keep the normalized snapshot supplied by
+        # the task so every local generation uses the values the user chose
+        # in the workbench.
+        self.sampling = normalize_sampling(sampling)
         self.enable_mtp = bool(enable_mtp)
         self.mtp_active = False
         self.remove_thinking_tags = bool(remove_thinking_tags)
@@ -3682,6 +3818,68 @@ class LocalCaptionClient:
             except Exception:
                 pass
 
+    def _sampling_logits_processor(self) -> Any | None:
+        """Apply OpenAI-style frequency/presence penalties to HF generation."""
+        frequency_penalty = float(self.sampling.get("frequency_penalty", 0.0))
+        presence_penalty = float(self.sampling.get("presence_penalty", 0.0))
+        if frequency_penalty == 0.0 and presence_penalty == 0.0:
+            return None
+        try:
+            from transformers import LogitsProcessor, LogitsProcessorList
+        except ImportError as error:
+            try:
+                from transformers.generation.logits_process import (
+                    LogitsProcessor,
+                    LogitsProcessorList,
+                )
+            except ImportError:
+                raise RuntimeError(
+                    "当前 Transformers 运行库不支持本地频率/存在惩罚；"
+                    "请升级 requirements-local.txt 中的 transformers。"
+                ) from error
+        if self.torch is None:
+            raise RuntimeError("本地模型运行库尚未初始化，无法应用采样参数")
+        torch = self.torch
+
+        class FrequencyPresencePenaltyProcessor(LogitsProcessor):
+            def __init__(self, frequency: float, presence: float):
+                self.frequency = frequency
+                self.presence = presence
+
+            def __call__(self, input_ids, scores):
+                if input_ids is None or getattr(scores, "ndim", 0) != 2:
+                    return scores
+                batch_size, vocab_size = scores.shape
+                if batch_size <= 0 or vocab_size <= 0:
+                    return scores
+                token_ids = input_ids.to(device=scores.device, dtype=torch.long)
+                if token_ids.ndim != 2 or token_ids.shape[0] != batch_size:
+                    return scores
+                token_ids = token_ids.clamp(0, vocab_size - 1)
+                # Only the tokens that have already appeared need updating.
+                # Building a dense [batch, vocab] count matrix on every
+                # generation step is prohibitively expensive for 100K+
+                # vocabularies and can erase the speed benefit of local
+                # inference.  Unique/counts keeps the work proportional to
+                # the prompt and generated sequence length instead.
+                adjusted = scores.clone()
+                for row in range(batch_size):
+                    unique_ids, counts = torch.unique(
+                        token_ids[row], return_counts=True
+                    )
+                    penalty = counts.to(scores.dtype) * self.frequency
+                    if self.presence:
+                        penalty = penalty + self.presence
+                    adjusted[row, unique_ids] -= penalty
+                return adjusted
+
+        return LogitsProcessorList([
+            FrequencyPresencePenaltyProcessor(
+                frequency_penalty,
+                presence_penalty,
+            )
+        ])
+
     def caption_image(self, path: Path, prompt: str) -> str:
         self._ensure_loaded()
         self.token.check()
@@ -3733,15 +3931,28 @@ class LocalCaptionClient:
             "max_new_tokens": self.sampling["max_tokens"],
             "do_sample": self.sampling["temperature"] > 0,
         }
+        logits_processor = self._sampling_logits_processor()
+        if logits_processor is not None:
+            generation["logits_processor"] = logits_processor
         if self.mtp_active:
             generation["use_mtp"] = True
         if generation["do_sample"]:
             generation.update({
                 "temperature": max(0.01, self.sampling["temperature"]),
                 "top_p": self.sampling["top_p"],
+                # Passing zero explicitly prevents Transformers from falling
+                # back to its own default top_k=50 when the workbench has
+                # disabled top-k filtering.
+                "top_k": self.sampling["top_k"],
             })
-            if self.sampling["top_k"]:
-                generation["top_k"] = self.sampling["top_k"]
+        # Transformers exposes LM Studio-style repeat penalty directly.  Min-P
+        # is available in current Transformers releases; only send a non-zero
+        # value so older model wrappers that do not implement it keep working
+        # with the rest of the sampling controls.
+        if self.sampling["repeat_penalty"] != 1.0:
+            generation["repetition_penalty"] = self.sampling["repeat_penalty"]
+        if self.sampling["min_p"] > 0.0:
+            generation["min_p"] = self.sampling["min_p"]
         try:
             # Most Transformers VLM implementations are not safe to call from
             # several Python threads on one model instance. Serializing only
@@ -3751,6 +3962,9 @@ class LocalCaptionClient:
                 self.token.check()
                 if self.sampling["seed"] is not None:
                     self.torch.manual_seed(self.sampling["seed"])
+                    cuda = getattr(self.torch, "cuda", None)
+                    if cuda is not None and cuda.is_available():
+                        cuda.manual_seed_all(self.sampling["seed"])
                 with self.torch.inference_mode():
                     try:
                         generated = self.model.generate(
@@ -3857,12 +4071,59 @@ def load_incomplete_paths(
     mode: str,
     data_root: Path | None = None,
 ) -> list[Path]:
-    state = load_json(project_data_path(folder, data_root) / "state.json", {})
-    if not isinstance(state, dict) or not isinstance(state.get("items"), dict):
+    project_dir = project_data_path(folder, data_root)
+    state = load_json(project_dir / "state.json", {})
+    if not isinstance(state, dict):
         return []
     extensions = IMAGE_EXTENSIONS if mode == "image" else VIDEO_EXTENSIONS
+    items = state.get("items") if isinstance(state.get("items"), dict) else {}
+    # For large runs state.json intentionally stores only a bounded recent
+    # snapshot.  Rebuild the pending set from the append-only event journal so
+    # resume remains complete without making every checkpoint O(number of
+    # files).  Older projects without a run id continue using their snapshot.
+    if state.get("items_truncated") or state.get("pending_events_omitted"):
+        # A process can exit between two journal flushes.  Re-scan the media
+        # directory as a final safety net so no file is accidentally omitted
+        # from a resume just because its last event was still buffered.
+        try:
+            scanned = scan_media(folder, mode).files
+            return sorted(
+                path for path in scanned if not has_usable_caption(path)
+            )
+        except Exception:
+            # Fall through to the event log if the directory is temporarily
+            # unavailable; the journal remains useful for manual recovery.
+            pass
+    if not items:
+        run_id = str(state.get("run_id") or "").strip()
+        event_paths = []
+        if run_id:
+            event_paths.append(project_dir / f"run-{run_id}.jsonl")
+        if not event_paths:
+            event_paths = sorted(
+                project_dir.glob("run-*.jsonl"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )[:1]
+        latest: dict[str, str] = {}
+        for event_path in event_paths:
+            try:
+                with event_path.open("r", encoding="utf-8") as stream:
+                    for line in stream:
+                        try:
+                            event = json.loads(line)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            continue
+                        if isinstance(event, dict) and event.get("path"):
+                            latest[str(event["path"])] = str(event.get("status") or "")
+            except (OSError, UnicodeError):
+                continue
+        items = {
+            relative: {"status": status}
+            for relative, status in latest.items()
+        }
     result: list[Path] = []
-    for relative, event in state["items"].items():
+    for relative, event in items.items():
         if not isinstance(event, dict) or event.get("status") not in {
             "failed", "cancelled", "running", "pending",
         }:
@@ -3944,6 +4205,41 @@ class ProjectJournal:
         self.failures: list[dict[str, str]] = []
         self._lock = threading.Lock()
         self._last_checkpoint = 0.0
+        self._events_stream = None
+        self._log_stream = None
+        self._records_since_flush = 0
+        self._items_truncated = False
+
+    def _flush_streams(self, *, force: bool = False) -> None:
+        """Flush journal streams without syncing on every image.
+
+        A buffered append-only journal is much cheaper than opening and
+        closing a file for every status event.  ``force`` is used at
+        checkpoints and shutdown so a completed run is durable.
+        """
+        streams = (self._events_stream, self._log_stream)
+        for stream in streams:
+            if stream is None:
+                continue
+            try:
+                stream.flush()
+                if force:
+                    os.fsync(stream.fileno())
+            except (OSError, ValueError):
+                # A read-only or externally closed journal must not take down
+                # the labeling workers; the in-memory state remains usable.
+                pass
+
+    def _close_streams(self) -> None:
+        for attribute in ("_events_stream", "_log_stream"):
+            stream = getattr(self, attribute, None)
+            setattr(self, attribute, None)
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     def start(self, metadata: dict[str, Any]) -> None:
         previous = load_json(self.state_path, {})
@@ -3968,6 +4264,8 @@ class ProjectJournal:
             "status": "running", "started_at": datetime.now().isoformat(timespec="seconds"),
             "owner_pid": os.getpid(),
             "metadata": metadata, "items": {},
+            "item_count": 0,
+            "items_truncated": False,
         }
         if previous_run_id:
             self.state["previous_run"] = {
@@ -3975,6 +4273,17 @@ class ProjectJournal:
                 "status": previous_status,
             }
         atomic_write_json(self.state_path, self.state)
+        # Keep the event and human-readable logs open for the duration of the
+        # run.  This avoids two filesystem opens plus a close per image.
+        try:
+            self._events_stream = self.events_path.open(
+                "a", encoding="utf-8", newline="", buffering=64 * 1024
+            )
+            self._log_stream = self.log_path.open(
+                "a", encoding="utf-8", newline="", buffering=32 * 1024
+            )
+        except OSError:
+            self._close_streams()
         self._last_checkpoint = time.monotonic()
 
     def record(self, path: Path, status: str, detail: str = "") -> None:
@@ -3985,25 +4294,63 @@ class ProjectJournal:
         }
         line = json.dumps(event, ensure_ascii=False)
         with self._lock:
-            with self.events_path.open("a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
-            self.state["items"][relative] = event
+            wrote_event = False
+            if self._events_stream is not None:
+                try:
+                    self._events_stream.write(line + "\n")
+                    wrote_event = True
+                except (OSError, ValueError):
+                    self._events_stream = None
+            if not wrote_event:
+                # Fallback for journals created on a read-only/transient
+                # filesystem.  Normal runs use the persistent stream above.
+                try:
+                    with self.events_path.open("a", encoding="utf-8") as stream:
+                        stream.write(line + "\n")
+                except OSError:
+                    pass
+            self.state["item_count"] = int(self.state.get("item_count", 0)) + 1
+            items = self.state.setdefault("items", {})
+            if relative in items or len(items) < JOURNAL_STATE_ITEM_LIMIT:
+                items[relative] = event
+            else:
+                self._items_truncated = True
+                self.state["items_truncated"] = True
             self.state["updated_at"] = event["time"]
             if status == "failed":
                 self.failures.append({"path": relative, "error": detail})
+            self._records_since_flush += 1
             now = time.monotonic()
-            if now - self._last_checkpoint >= self.checkpoint_interval:
+            if (
+                self._records_since_flush >= JOURNAL_FLUSH_RECORDS
+                or now - self._last_checkpoint >= self.checkpoint_interval
+            ):
+                self._flush_streams()
                 atomic_write_json(self.state_path, self.state)
                 self._last_checkpoint = now
+                self._records_since_flush = 0
 
     def log(self, message: str) -> None:
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._lock:
-            with self.log_path.open("a", encoding="utf-8") as stream:
-                stream.write(f"[{stamp}] {message}\n")
+            line = f"[{stamp}] {message}\n"
+            wrote_log = False
+            if self._log_stream is not None:
+                try:
+                    self._log_stream.write(line)
+                    wrote_log = True
+                except (OSError, ValueError):
+                    self._log_stream = None
+            if not wrote_log:
+                try:
+                    with self.log_path.open("a", encoding="utf-8") as stream:
+                        stream.write(line)
+                except OSError:
+                    pass
 
     def finish(self, status: str, summary: dict[str, Any]) -> None:
         with self._lock:
+            self._flush_streams(force=True)
             self.state["status"] = status
             self.state["finished_at"] = datetime.now().isoformat(timespec="seconds")
             self.state["summary"] = summary
@@ -4016,6 +4363,21 @@ class ProjectJournal:
             writer.writeheader()
             writer.writerows(self.failures)
             atomic_write_text(csv_path, buffer.getvalue())
+            self._close_streams()
+
+    def close(self) -> None:
+        with self._lock:
+            self._flush_streams(force=True)
+            self._close_streams()
+
+    def mark_pending_events_omitted(self) -> None:
+        """Record that a large run intentionally skipped pending rows."""
+        with self._lock:
+            self.state["pending_events_omitted"] = True
+            try:
+                atomic_write_json(self.state_path, self.state)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -4039,7 +4401,8 @@ class BatchRunner:
     ):
         self.event_callback = event_callback
         self.token = CancellationToken()
-        self.transport = transport or HttpTransport()
+        self._owns_transport = transport is None
+        self.transport = transport if transport is not None else HttpTransport()
         self.media_worker_factory = media_worker_factory or MediaWorkerController
         self._media_worker: MediaWorkerController | None = None
         self._media_worker_lock = threading.Lock()
@@ -4229,6 +4592,13 @@ class BatchRunner:
             summary.total = len(scan.files) + len(scan.unreadable)
             self._emit("scan", result=scan)
             pending: queue.Queue[Path] = queue.Queue()
+            # Writing a pending event for every file is useful for small jobs
+            # but becomes pure startup I/O for a 100k-file directory.  Large
+            # runs resume from the media scan (and final TXT health) instead;
+            # the journal records that choice explicitly.
+            omit_pending_events = len(scan.files) > JOURNAL_STATE_ITEM_LIMIT
+            if omit_pending_events:
+                journal.mark_pending_events_omitted()
             for path, detail in scan.unreadable.items():
                 summary.failed += 1
                 summary.failures.append((path, detail))
@@ -4246,10 +4616,15 @@ class BatchRunner:
                     journal.record(path, "skipped", "已有有效 TXT")
                     self._emit("status", path=path, status="skipped", detail="已有有效 TXT")
                 else:
-                    journal.record(path, "pending", "等待处理")
+                    if not omit_pending_events:
+                        journal.record(path, "pending", "等待处理")
                     pending.put(path)
 
             lock = threading.Lock()
+            progress_state = {
+                "last_emit": 0.0,
+                "last_completed": -1,
+            }
             if backend == "local":
                 if local_runtime == "lmstudio":
                     client = LmStudioCaptionClient(
@@ -4278,6 +4653,7 @@ class BatchRunner:
                         client = LocalCaptionClient(
                             Path(local_model_folder),
                             self.token,
+                            sampling=sampling,
                             enable_mtp=effective_mtp,
                             remove_thinking_tags=remove_thinking_tags,
                         )
@@ -4287,6 +4663,7 @@ class BatchRunner:
                         client = LocalCaptionClient(
                             Path(local_model_folder), self.token
                         )
+                        client.sampling = sampling
                         client.enable_mtp = effective_mtp
                         client.remove_thinking_tags = remove_thinking_tags
             else:
@@ -4399,10 +4776,34 @@ class BatchRunner:
                         pending.task_done()
                         with lock:
                             completed = summary.success + summary.skipped + summary.failed + summary.cancelled
-                        elapsed = max(0.001, time.monotonic() - started)
-                        remaining = max(0, summary.total - completed)
-                        eta = remaining * elapsed / max(1, completed)
-                        self._emit("progress", completed=completed, total=summary.total, eta=eta)
+                            now = time.monotonic()
+                            # Progress is informational; emitting one event per
+                            # image overwhelms the Tk event queue on 100k-file
+                            # runs.  Keep the final event exact, while sending
+                            # at most ~4 updates/sec and at least every 32
+                            # completed items for fast batches.
+                            step = max(
+                                1,
+                                min(32, max(1, summary.total // 200)),
+                            )
+                            should_emit = (
+                                completed >= summary.total
+                                or completed - progress_state["last_completed"] >= step
+                                or now - progress_state["last_emit"] >= 0.25
+                            )
+                            if should_emit:
+                                progress_state["last_emit"] = now
+                                progress_state["last_completed"] = completed
+                        if should_emit:
+                            elapsed = max(0.001, time.monotonic() - started)
+                            remaining = max(0, summary.total - completed)
+                            eta = remaining * elapsed / max(1, completed)
+                            self._emit(
+                                "progress",
+                                completed=completed,
+                                total=summary.total,
+                                eta=eta,
+                            )
 
             workers = [threading.Thread(target=worker, daemon=True, name=f"caption-worker-{index}") for index in range(concurrency)]
             for thread in workers:
@@ -4496,6 +4897,11 @@ class BatchRunner:
                 self._media_worker = None
             if media_worker is not None:
                 media_worker.close()
+            if self._owns_transport:
+                try:
+                    self.transport.close()
+                except Exception:
+                    pass
             self._running.clear()
 
 

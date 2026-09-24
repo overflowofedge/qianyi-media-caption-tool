@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 import webbrowser
@@ -110,7 +111,12 @@ UI_MONO_SIZE = 13
 # text.  The adaptive typography hook below steps this down only on compact
 # windows so values remain readable without being clipped.
 UI_INPUT_SIZE = 16
-WORKSPACE_LEFT_WIDTH = 360
+# The gallery is paginated, while the Treeview is a detail view.  Limiting
+# its materialized rows prevents Tk from allocating tens of thousands of
+# native row objects for a large project; search/filtering still narrows the
+# full in-memory item set before this display cap is applied.
+RESULT_TABLE_ITEM_LIMIT = 2000
+WORKSPACE_LEFT_WIDTH = 420
 WORKSPACE_CENTER_WIDTH = 600
 WORKSPACE_RIGHT_WIDTH = 420
 RELEASE_NOTES = (
@@ -234,12 +240,57 @@ LOCAL_RUNTIME_PORTALS = {
 SAMPLING_PRESETS = {
     "稳定标注": {
         "max_tokens": 1200, "temperature": 0.1, "top_p": 0.85, "top_k": 0,
+        "repeat_penalty": 1.08, "min_p": 0.05,
         "frequency_penalty": 0.0, "presence_penalty": 0.0, "seed": 42,
     },
     "平衡反推": dict(DEFAULT_SAMPLING),
     "创意扩写": {
         "max_tokens": 2400, "temperature": 0.8, "top_p": 0.95, "top_k": 50,
+        "repeat_penalty": 1.03, "min_p": 0.02,
         "frequency_penalty": 0.1, "presence_penalty": 0.15, "seed": None,
+    },
+}
+
+# Keep the sampler vocabulary and help text in one place.  The same metadata
+# drives the main three-column workspace and the standalone reverse panel so
+# labels, ranges and hover explanations cannot drift apart or be truncated in
+# one of the two views.
+SAMPLING_FIELD_META = {
+    "max_tokens": {
+        "label": "Max Tokens",
+        "hint": "单次最多生成多少个 token。视觉打标建议 800–1600；过大只会增加耗时和显存。",
+    },
+    "temperature": {
+        "label": "Temperature",
+        "hint": "随机性强度。越低越稳定、标签更一致；视觉打标建议 0.10–0.45，通常不建议超过 0.80。",
+    },
+    "top_p": {
+        "label": "Top P",
+        "hint": "从累计概率范围内选词。越低越保守；视觉打标建议 0.80–0.95，常用 0.90。",
+    },
+    "top_k": {
+        "label": "Top K",
+        "hint": "每一步最多保留多少个候选 token。0 表示关闭；视觉打标建议 20–80，想保持自然可设为 0。",
+    },
+    "min_p": {
+        "label": "Min P",
+        "hint": "过滤明显低概率候选，能减少杂词和异常标签。0 表示关闭；建议 0.02–0.08。",
+    },
+    "repeat_penalty": {
+        "label": "重复惩罚",
+        "hint": "抑制重复词、循环标签和无意义复读。1.0 表示关闭；视觉打标建议 1.03–1.10。",
+    },
+    "frequency_penalty": {
+        "label": "频率惩罚",
+        "hint": "按已出现次数降低重复 token 的概率，主要用于 API 兼容接口。建议 0.0–0.30。",
+    },
+    "presence_penalty": {
+        "label": "存在惩罚",
+        "hint": "只要 token 出现过就降低再次出现的概率，主要用于 API 兼容接口。建议 0.0–0.20。",
+    },
+    "seed": {
+        "label": "Seed",
+        "hint": "随机种子。填写数字可复现相近结果；留空或点击骰子使用随机种子。",
     },
 }
 
@@ -594,9 +645,9 @@ def configure_tk_rendering(root: tk.Tk) -> None:
 
     Tk can report a monitor-derived scaling value above 1.0 even after the
     process is DPI-aware.  This pixel-oriented interface uses a stable 96-DPI
-    logical canvas; normalizing Tk's own scaling keeps the 1180x760 window and
-    three-column measurements unchanged while rendering text and bitmap icons
-    at their native pixel size.
+    logical canvas; normalizing Tk's own scaling keeps the three-column
+    measurements stable while rendering text and bitmap icons at their native
+    pixel size.
     """
     if sys.platform != "win32":
         return
@@ -655,7 +706,9 @@ def configure_launch_window(root: tk.Tk) -> str:
 def configure_main_window(root: tk.Tk) -> str:
     # The working surface gets more height for the three-column inspector and
     # result panels, which reduces clipped labels on dense layouts.
-    return _configure_window_geometry(root, 1720, 1200)
+    # The extra width belongs to the left settings inspector; the center and
+    # result columns keep their previous minimum widths.
+    return _configure_window_geometry(root, 1780, 1200)
 
 
 def center_dialog(dialog: tk.Toplevel, parent: tk.Misc) -> tuple[int, int]:
@@ -711,8 +764,7 @@ class ToolTip:
         self.window.overrideredirect(True)
         x = self.widget.winfo_rootx()
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-        self.window.geometry(f"+{x}+{y}")
-        tk.Label(
+        label = tk.Label(
             self.window,
             text=self.text,
             background=COLORS["surface_alt"],
@@ -721,8 +773,22 @@ class ToolTip:
             relief=tk.SOLID,
             padx=8,
             pady=4,
+            wraplength=360,
+            justify=tk.LEFT,
+            anchor=tk.W,
             font=(UI_FONT, UI_SMALL_SIZE),
-        ).pack()
+        )
+        label.pack()
+        self.window.update_idletasks()
+        width = self.window.winfo_reqwidth()
+        height = self.window.winfo_reqheight()
+        screen_width = self.widget.winfo_screenwidth()
+        screen_height = self.widget.winfo_screenheight()
+        x = max(6, min(x, screen_width - width - 6))
+        if y + height > screen_height - 6:
+            y = self.widget.winfo_rooty() - height - 6
+        y = max(6, min(y, screen_height - height - 6))
+        self.window.geometry(f"{width}x{height}+{x}+{y}")
 
     def hide(self, _event=None) -> None:
         if self.after_id is not None:
@@ -995,6 +1061,10 @@ class MediaGallery(ttk.Frame):
         self.request_thumbnail = request_thumbnail
         self.get_thumbnail = get_thumbnail
         self.items: list[dict] = []
+        # Keep item updates O(1).  The previous linear scan became a major UI
+        # bottleneck when a 100k-image project received a status event for
+        # every file.
+        self._item_indices: dict[str, int] = {}
         self.selected: set[str] = set()
         self.page = 0
         self.page_size = 16
@@ -1141,6 +1211,11 @@ class MediaGallery(ttk.Frame):
 
     def set_items(self, items: list[dict], selected: set[str]) -> None:
         self.items = list(items)
+        self._item_indices = {
+            str(item["path"]): index
+            for index, item in enumerate(self.items)
+            if isinstance(item, dict) and item.get("path") is not None
+        }
         self.selected = set(selected)
         page_count = self.page_count
         if self.page >= page_count:
@@ -1301,10 +1376,9 @@ class MediaGallery(ttk.Frame):
 
     def update_item(self, item: dict) -> None:
         key = str(item["path"])
-        for index, current in enumerate(self.items):
-            if str(current["path"]) == key:
-                self.items[index] = item
-                break
+        index = self._item_indices.get(key)
+        if index is not None and index < len(self.items):
+            self.items[index] = item
         label = self.status_labels.get(key)
         if label is not None and label.winfo_exists():
             label.configure(
@@ -1432,6 +1506,9 @@ class CaptionApp:
         self.counts = {status: 0 for status in STATUS_TEXT}
         self.counts["total"] = 0
         self.caption_health_counts = {"missing": 0, "invalid": 0}
+        self._batch_success_events = 0
+        self._batch_last_progress_log = 0.0
+        self._event_overflow_count = 0
 
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self._set_window_icon()
@@ -3383,6 +3460,7 @@ class CaptionApp:
             textvariable=self.local_runtime_label_var,
             state="readonly",
             values=list(LOCAL_RUNTIME_OPTIONS),
+            width=24,
         )
         self.local_runtime_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -3401,7 +3479,7 @@ class CaptionApp:
             platform_card,
             text="本地模式可切换 Hugging Face、LM Studio 和 llama.cpp。",
             style="Muted.TLabel",
-            wraplength=320,
+            wraplength=370,
             justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(8, 0))
 
@@ -3409,7 +3487,7 @@ class CaptionApp:
             platform_card,
             textvariable=self.platform_status_var,
             style="Muted.TLabel",
-            wraplength=320,
+            wraplength=370,
             justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(10, 0))
 
@@ -4376,6 +4454,7 @@ class CaptionApp:
             textvariable=self.local_runtime_label_var,
             state="readonly",
             values=list(LOCAL_RUNTIME_OPTIONS),
+            width=24,
         )
         self.single_compact_runtime_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.single_compact_runtime_box.bind(
@@ -4385,14 +4464,14 @@ class CaptionApp:
             platform_card,
             text="本地模式可切换 Hugging Face、LM Studio 和 llama.cpp。",
             style="Muted.TLabel",
-            wraplength=320,
+            wraplength=370,
             justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(8, 0))
         ttk.Label(
             platform_card,
             textvariable=self.platform_status_var,
             style="Muted.TLabel",
-            wraplength=320,
+            wraplength=370,
             justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(10, 0))
 
@@ -4942,46 +5021,84 @@ class CaptionApp:
             preset_row, text="↻", width=3, style="Icon.TButton", command=self.reset_sampling
         )
         self.single_sampling_reset_button.pack(side=tk.LEFT, padx=(6, 0))
-
-        controls = ttk.Frame(card, style="Surface.TFrame")
-        controls.pack(fill=tk.X)
-        controls.grid_columnconfigure(0, weight=1, uniform="single-sampling")
-        controls.grid_columnconfigure(1, weight=1, uniform="single-sampling")
-        self.single_sampling_control_widgets: dict[str, tk.Widget] = {}
-        fields = (
-            ("Max Tokens", self.max_tokens_var, 64, 32768, 64),
-            ("Temperature", self.temperature_var, 0.0, 2.0, 0.05),
-            ("Top P", self.top_p_var, 0.0, 1.0, 0.05),
-            ("Top K", self.top_k_var, 0, 500, 1),
-            ("频率惩罚", self.frequency_penalty_var, -2.0, 2.0, 0.05),
-            ("存在惩罚", self.presence_penalty_var, -2.0, 2.0, 0.05),
+        ToolTip(
+            self.single_sampling_preset_box,
+            "选择一组适合视觉反推的起始参数；选择后仍可逐项微调。",
         )
-        for index, (label, variable, minimum, maximum, increment) in enumerate(fields):
-            group = ttk.Frame(controls, style="Surface.TFrame")
-            group.grid(
-                row=index // 2,
-                column=index % 2,
-                sticky=tk.EW,
-                padx=(0, 7) if index % 2 == 0 else (0, 0),
-                pady=(0, 7),
-            )
-            ttk.Label(group, text=label, style="Surface.TLabel").pack(fill=tk.X)
-            control = ttk.Spinbox(
-                group,
-                from_=minimum,
-                to=maximum,
-                increment=increment,
-                textvariable=variable,
-            )
-            control.pack(fill=tk.X, pady=(3, 0))
-            self.single_sampling_control_widgets[label] = control
-        seed_group = ttk.Frame(controls, style="Surface.TFrame")
-        seed_group.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=(0, 7))
-        ttk.Label(seed_group, text="Seed", style="Surface.TLabel").pack(fill=tk.X)
+        ToolTip(self.single_sampling_reset_button, "恢复默认采样参数")
+        self.single_sampling_control_widgets: dict[str, tk.Widget] = {}
+        self.single_sampling_control_keys = {}
+        variables = {
+            "max_tokens": (self.max_tokens_var, 64, 32768, 64),
+            "temperature": (self.temperature_var, 0.0, 2.0, 0.05),
+            "top_p": (self.top_p_var, 0.0, 1.0, 0.05),
+            "top_k": (self.top_k_var, 0, 500, 1),
+            "min_p": (self.min_p_var, 0.0, 1.0, 0.01),
+            "repeat_penalty": (self.repeat_penalty_var, 0.8, 2.0, 0.01),
+            "frequency_penalty": (self.frequency_penalty_var, -2.0, 2.0, 0.05),
+            "presence_penalty": (self.presence_penalty_var, -2.0, 2.0, 0.05),
+        }
+
+        def add_section(title: str, keys: tuple[str, ...]) -> None:
+            ttk.Label(
+                card, text=title, style="SurfaceSection.TLabel", anchor=tk.W
+            ).pack(fill=tk.X, pady=(7, 5))
+            controls = ttk.Frame(card, style="Surface.TFrame")
+            controls.pack(fill=tk.X)
+            for column in range(2):
+                controls.grid_columnconfigure(
+                    column, weight=1, uniform="single-sampling"
+                )
+            for index, key in enumerate(keys):
+                variable, minimum, maximum, increment = variables[key]
+                label = SAMPLING_FIELD_META[key]["label"]
+                group = ttk.Frame(controls, style="Surface.TFrame")
+                group.grid(
+                    row=index // 2,
+                    column=index % 2,
+                    sticky=tk.EW,
+                    padx=(0, 7) if index % 2 == 0 else (0, 0),
+                    pady=(0, 7),
+                )
+                label_widget = ttk.Label(
+                    group, text=label, style="Surface.TLabel", anchor=tk.W
+                )
+                label_widget.pack(fill=tk.X)
+                control = ttk.Spinbox(
+                    group,
+                    from_=minimum,
+                    to=maximum,
+                    increment=increment,
+                    textvariable=variable,
+                )
+                control.pack(fill=tk.X, pady=(3, 0))
+                ToolTip(label_widget, SAMPLING_FIELD_META[key]["hint"])
+                ToolTip(control, SAMPLING_FIELD_META[key]["hint"])
+                control.bind(
+                    "<MouseWheel>", self._form_control_mousewheel, add="+"
+                )
+                self.single_sampling_control_widgets[label] = control
+                self.single_sampling_control_keys[key] = control
+
+        add_section("基础采样", ("max_tokens", "temperature", "top_p", "top_k"))
+        add_section(
+            "质量与重复控制",
+            ("min_p", "repeat_penalty", "frequency_penalty", "presence_penalty"),
+        )
+
+        ttk.Label(
+            card,
+            text=SAMPLING_FIELD_META["seed"]["label"],
+            style="SurfaceSection.TLabel",
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(7, 5))
+        seed_group = ttk.Frame(card, style="Surface.TFrame")
+        seed_group.pack(fill=tk.X, pady=(0, 7))
         seed_row = ttk.Frame(seed_group, style="Surface.TFrame")
-        seed_row.pack(fill=tk.X, pady=(3, 0))
+        seed_row.pack(fill=tk.X)
+        seed_row.grid_columnconfigure(0, weight=1)
         self.single_seed_entry = ttk.Entry(seed_row, textvariable=self.seed_var)
-        self.single_seed_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.single_seed_entry.grid(row=0, column=0, sticky=tk.EW)
         self.single_seed_random_button = ttk.Button(
             seed_row,
             text="⚅",
@@ -4989,12 +5106,23 @@ class CaptionApp:
             style="Icon.TButton",
             command=self.randomize_sampling_seed,
         )
-        self.single_seed_random_button.pack(side=tk.LEFT, padx=(6, 0))
+        self.single_seed_random_button.grid(row=0, column=1, padx=(6, 0))
         self.single_sampling_save_button = ttk.Button(
-            seed_row, text="保存参数", command=self.save_sampling_settings
+            seed_row,
+            text="保存参数",
+            width=8,
+            command=self.save_sampling_settings,
         )
-        self.single_sampling_save_button.pack(side=tk.LEFT, padx=(7, 0))
+        self.single_sampling_save_button.grid(row=0, column=2, padx=(7, 0))
+        ToolTip(self.single_seed_entry, SAMPLING_FIELD_META["seed"]["hint"])
+        ToolTip(
+            self.single_seed_random_button, SAMPLING_FIELD_META["seed"]["hint"]
+        )
         self.single_sampling_control_widgets["Seed"] = self.single_seed_entry
+        self.single_sampling_control_keys["seed"] = self.single_seed_entry
+        self.single_seed_entry.bind(
+            "<MouseWheel>", self._form_control_mousewheel, add="+"
+        )
         self.single_sampling_support_var = tk.StringVar(value="")
         ttk.Label(
             card,
@@ -5139,6 +5267,7 @@ class CaptionApp:
 
     def _single_test_connection(self) -> None:
         provider_key = self._provider_key()
+        model_key = self._model_key() if provider_key == DEFAULT_PROVIDER_KEY else ""
         typed = self.single_api_key_var.get().strip()
         secret = typed if typed and typed != self.single_api_key_placeholder else self.settings_store.get_api_key(provider_key)
         endpoint = self.custom_endpoint_var.get().strip()
@@ -5157,7 +5286,10 @@ class CaptionApp:
         def worker() -> None:
             try:
                 result = test_provider_connection(
-                    provider_key, secret, api_endpoint=endpoint
+                    provider_key,
+                    secret,
+                    api_endpoint=endpoint,
+                    model_key=model_key,
                 )
                 payload = {"ok": True, **result}
             except Exception as error:
@@ -5403,6 +5535,36 @@ class CaptionApp:
         self.llama_mmproj_path_var.set(selected)
         self._refresh_single_platform_controls()
 
+    @staticmethod
+    def _set_sampling_control_states(
+        key_map: dict[str, tk.Widget],
+        *,
+        is_local: bool,
+        is_lmstudio: bool,
+        supported: frozenset[str] | set[str] | None = None,
+    ) -> None:
+        """Keep sampler controls readable while reflecting route capabilities.
+
+        LM Studio owns its sampler and therefore disables every numeric
+        control. Local Hugging Face/llama.cpp routes use the complete
+        workbench sampler. Built-in API providers enable only fields that are
+        known to be accepted, avoiding a misleading editable value that the
+        request layer would have to discard.
+        """
+        if is_lmstudio:
+            state_for = lambda _key: tk.DISABLED
+        elif is_local or supported is None:
+            state_for = lambda _key: tk.NORMAL
+        else:
+            state_for = lambda key: (
+                tk.NORMAL if key in supported else tk.DISABLED
+            )
+        for key, control in key_map.items():
+            try:
+                control.configure(state=state_for(key))
+            except tk.TclError:
+                pass
+
     def _refresh_single_platform_controls(self) -> None:
         if hasattr(self, "single_compact_provider_box"):
             self._refresh_single_compact_platform_controls()
@@ -5505,8 +5667,12 @@ class CaptionApp:
             self.single_sampling_reset_button.configure(state=sampling_state)
             self.single_sampling_save_button.configure(state=sampling_state)
             self.single_seed_random_button.configure(state=sampling_state)
-            for control in self.single_sampling_control_widgets.values():
-                control.configure(state=sampling_state)
+            self._set_sampling_control_states(
+                self.single_sampling_control_keys,
+                is_local=is_local,
+                is_lmstudio=is_lmstudio,
+                supported=None if is_local else provider.supported_parameters,
+            )
         self.single_mtp_switch.set_enabled(is_huggingface)
         self.single_thinking_switch.set_enabled(True)
 
@@ -5558,8 +5724,12 @@ class CaptionApp:
             self.single_sampling_reset_button.configure(state=sampling_state)
             self.single_sampling_save_button.configure(state=sampling_state)
             self.single_seed_random_button.configure(state=sampling_state)
-            for control in self.single_sampling_control_widgets.values():
-                control.configure(state=sampling_state)
+            self._set_sampling_control_states(
+                self.single_sampling_control_keys,
+                is_local=is_local,
+                is_lmstudio=is_lmstudio,
+                supported=None if is_local else provider.supported_parameters,
+            )
 
     def _build_sampling_panel(self, parent: ttk.Frame) -> None:
         self.sampling_support_var = tk.StringVar()
@@ -5593,6 +5763,10 @@ class CaptionApp:
         self.sampling_preset_box.bind(
             "<MouseWheel>", self._form_control_mousewheel, add="+"
         )
+        ToolTip(
+            self.sampling_preset_box,
+            "选择一组适合视觉反推的起始参数；选择后仍可逐项微调。",
+        )
         self.sampling_reset_button = ttk.Button(
             actions,
             text="↻",
@@ -5608,6 +5782,10 @@ class CaptionApp:
         self.temperature_var = tk.DoubleVar(value=DEFAULT_SAMPLING["temperature"])
         self.top_p_var = tk.DoubleVar(value=DEFAULT_SAMPLING["top_p"])
         self.top_k_var = tk.IntVar(value=DEFAULT_SAMPLING["top_k"])
+        self.repeat_penalty_var = tk.DoubleVar(
+            value=DEFAULT_SAMPLING["repeat_penalty"]
+        )
+        self.min_p_var = tk.DoubleVar(value=DEFAULT_SAMPLING["min_p"])
         self.frequency_penalty_var = tk.DoubleVar(
             value=DEFAULT_SAMPLING["frequency_penalty"]
         )
@@ -5615,56 +5793,42 @@ class CaptionApp:
             value=DEFAULT_SAMPLING["presence_penalty"]
         )
         self.seed_var = tk.StringVar()
-        controls = ttk.Frame(parent, style="Surface.TFrame")
-        controls.pack(fill=tk.X)
         self.sampling_control_widgets = {}
-        fields = (
-            ("Max Tokens", self.max_tokens_var, 64, 32768, 64),
-            ("Temperature", self.temperature_var, 0.0, 2.0, 0.05),
-            ("Top P", self.top_p_var, 0.0, 1.0, 0.05),
-            ("Top K", self.top_k_var, 0, 500, 1),
-            ("频率惩罚", self.frequency_penalty_var, -2.0, 2.0, 0.05),
-            ("存在惩罚", self.presence_penalty_var, -2.0, 2.0, 0.05),
-            ("Seed", self.seed_var, None, None, None),
-        )
-        for index, (label, variable, minimum, maximum, increment) in enumerate(fields):
-            group = ttk.Frame(controls, style="Surface.TFrame")
-            group.grid(
-                row=index // 2, column=index % 2, sticky=tk.EW,
-                padx=(0, 0)
-                if label == "Seed"
-                else ((0, 8) if index % 2 == 0 else (0, 0)),
-                pady=(0, 7),
-                columnspan=2 if label == "Seed" else 1,
-            )
+        self.sampling_control_keys = {}
+        variables = {
+            "max_tokens": (self.max_tokens_var, 64, 32768, 64),
+            "temperature": (self.temperature_var, 0.0, 2.0, 0.05),
+            "top_p": (self.top_p_var, 0.0, 1.0, 0.05),
+            "top_k": (self.top_k_var, 0, 500, 1),
+            "min_p": (self.min_p_var, 0.0, 1.0, 0.01),
+            "repeat_penalty": (self.repeat_penalty_var, 0.8, 2.0, 0.01),
+            "frequency_penalty": (self.frequency_penalty_var, -2.0, 2.0, 0.05),
+            "presence_penalty": (self.presence_penalty_var, -2.0, 2.0, 0.05),
+        }
+
+        def add_section(title: str, keys: tuple[str, ...]) -> None:
             ttk.Label(
-                group, text=label, style="Surface.TLabel", anchor=tk.W
-            ).pack(fill=tk.X)
-            if minimum is None:
-                seed_row = ttk.Frame(group, style="Surface.TFrame")
-                seed_row.pack(fill=tk.X, pady=(3, 0))
-                control = ttk.Entry(seed_row, textvariable=variable, width=9)
-                control.pack(side=tk.LEFT, fill=tk.X, expand=True)
-                self.seed_random_button = ttk.Button(
-                    seed_row,
-                    text="⚅",
-                    width=3,
-                    style="Icon.TButton",
-                    command=self.randomize_sampling_seed,
+                parent, text=title, style="SurfaceSection.TLabel", anchor=tk.W
+            ).pack(fill=tk.X, pady=(7, 5))
+            controls = ttk.Frame(parent, style="Surface.TFrame")
+            controls.pack(fill=tk.X)
+            for column in range(2):
+                controls.grid_columnconfigure(column, weight=1, uniform="sampling")
+            for index, key in enumerate(keys):
+                variable, minimum, maximum, increment = variables[key]
+                label = SAMPLING_FIELD_META[key]["label"]
+                group = ttk.Frame(controls, style="Surface.TFrame")
+                group.grid(
+                    row=index // 2,
+                    column=index % 2,
+                    sticky=tk.EW,
+                    padx=(0, 8) if index % 2 == 0 else (0, 0),
+                    pady=(0, 7),
                 )
-                self.seed_random_button.pack(side=tk.LEFT, padx=(6, 0))
-                self.seed_random_tooltip = ToolTip(
-                    self.seed_random_button, "随机生成种子"
+                label_widget = ttk.Label(
+                    group, text=label, style="Surface.TLabel", anchor=tk.W
                 )
-                self.sampling_save_button = ttk.Button(
-                    seed_row,
-                    text="保存参数",
-                    command=self.save_sampling_settings,
-                )
-                self.sampling_save_button.pack(side=tk.RIGHT, padx=(8, 0))
-                self.sampling_control_widgets[label] = control
-                self.seed_entry = control
-            else:
+                label_widget.pack(fill=tk.X)
                 control = ttk.Spinbox(
                     group,
                     from_=minimum,
@@ -5674,17 +5838,61 @@ class CaptionApp:
                     width=9,
                 )
                 control.pack(fill=tk.X, pady=(3, 0))
+                ToolTip(label_widget, SAMPLING_FIELD_META[key]["hint"])
+                ToolTip(control, SAMPLING_FIELD_META[key]["hint"])
+                control.bind(
+                    "<MouseWheel>", self._form_control_mousewheel, add="+"
+                )
                 self.sampling_control_widgets[label] = control
-            control.bind(
-                "<MouseWheel>", self._form_control_mousewheel, add="+"
-            )
-        for column in range(2):
-            controls.grid_columnconfigure(column, weight=1, uniform="sampling")
+                self.sampling_control_keys[key] = control
+
+        add_section("基础采样", ("max_tokens", "temperature", "top_p", "top_k"))
+        add_section(
+            "质量与重复控制",
+            ("min_p", "repeat_penalty", "frequency_penalty", "presence_penalty"),
+        )
+
+        ttk.Label(
+            parent,
+            text=SAMPLING_FIELD_META["seed"]["label"],
+            style="SurfaceSection.TLabel",
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(7, 5))
+        seed_group = ttk.Frame(parent, style="Surface.TFrame")
+        seed_group.pack(fill=tk.X, pady=(0, 7))
+        seed_row = ttk.Frame(seed_group, style="Surface.TFrame")
+        seed_row.pack(fill=tk.X)
+        seed_row.grid_columnconfigure(0, weight=1)
+        self.seed_entry = ttk.Entry(seed_row, textvariable=self.seed_var)
+        self.seed_entry.grid(row=0, column=0, sticky=tk.EW)
+        self.seed_random_button = ttk.Button(
+            seed_row,
+            text="⚅",
+            width=3,
+            style="Icon.TButton",
+            command=self.randomize_sampling_seed,
+        )
+        self.seed_random_button.grid(row=0, column=1, padx=(6, 0))
+        self.seed_random_tooltip = ToolTip(
+            self.seed_random_button, SAMPLING_FIELD_META["seed"]["hint"]
+        )
+        self.sampling_save_button = ttk.Button(
+            seed_row,
+            text="保存参数",
+            width=8,
+            command=self.save_sampling_settings,
+        )
+        self.sampling_save_button.grid(row=0, column=2, padx=(8, 0))
+        ToolTip(self.seed_entry, SAMPLING_FIELD_META["seed"]["hint"])
+        self.sampling_control_widgets["Seed"] = self.seed_entry
+        self.sampling_control_keys["seed"] = self.seed_entry
+        self.seed_entry.bind("<MouseWheel>", self._form_control_mousewheel, add="+")
         ttk.Label(
             parent,
             textvariable=self.sampling_support_var,
             style="Muted.TLabel",
-            wraplength=320,
+            wraplength=370,
+            justify=tk.LEFT,
         ).pack(anchor=tk.W, fill=tk.X, pady=(2, 0))
 
     def _build_launch_view(self) -> None:
@@ -7980,11 +8188,23 @@ class CaptionApp:
             name
             for name in (
                 "max_tokens", "temperature", "top_p", "top_k",
-                "frequency_penalty", "presence_penalty", "seed",
+                "min_p", "repeat_penalty", "frequency_penalty",
+                "presence_penalty", "seed",
             )
             if name in provider.supported_parameters
         ]
-        self.sampling_support_var.set("当前平台发送参数：" + " · ".join(supported))
+        self.sampling_support_var.set(
+            "当前平台发送参数："
+            + " · ".join(SAMPLING_FIELD_META[name]["label"] for name in supported)
+        )
+        is_local = self.backend_var.get() == "local"
+        is_lmstudio = is_local and self.local_runtime_var.get() == "lmstudio"
+        self._set_sampling_control_states(
+            self.sampling_control_keys,
+            is_local=is_local,
+            is_lmstudio=is_lmstudio,
+            supported=None if is_local else provider.supported_parameters,
+        )
         self._refresh_single_platform_controls()
 
     def _sampling_values(self) -> dict:
@@ -7994,6 +8214,8 @@ class CaptionApp:
             "temperature": self.temperature_var,
             "top_p": self.top_p_var,
             "top_k": self.top_k_var,
+            "repeat_penalty": self.repeat_penalty_var,
+            "min_p": self.min_p_var,
             "frequency_penalty": self.frequency_penalty_var,
             "presence_penalty": self.presence_penalty_var,
             "seed": self.seed_var,
@@ -8013,13 +8235,18 @@ class CaptionApp:
         self.temperature_var.set(sampling["temperature"])
         self.top_p_var.set(sampling["top_p"])
         self.top_k_var.set(sampling["top_k"])
+        self.repeat_penalty_var.set(sampling["repeat_penalty"])
+        self.min_p_var.set(sampling["min_p"])
         self.frequency_penalty_var.set(sampling["frequency_penalty"])
         self.presence_penalty_var.set(sampling["presence_penalty"])
         self.seed_var.set("" if sampling["seed"] is None else str(sampling["seed"]))
         if hasattr(self, "sampling_summary_var"):
             self.sampling_summary_var.set(
                 f"{self.sampling_preset_var.get()}  ·  "
-                f"{sampling['max_tokens']} tokens  ·  T{sampling['temperature']:g}"
+                f"{sampling['max_tokens']} tokens  ·  "
+                f"T{sampling['temperature']:g}  ·  "
+                f"P{sampling['top_p']:g}  ·  "
+                f"R{sampling['repeat_penalty']:g}"
             )
 
     def _toggle_sampling_panel(self, expanded: bool | None = None) -> None:
@@ -8049,6 +8276,21 @@ class CaptionApp:
     def reset_sampling(self) -> None:
         self.sampling_preset_var.set("平衡反推")
         self._set_sampling_values(DEFAULT_SAMPLING)
+
+    @staticmethod
+    def _sampling_log_summary(sampling: dict[str, Any]) -> str:
+        """Return one compact, auditable line for a non-LM sampling snapshot."""
+        seed = sampling.get("seed")
+        return (
+            f"采样：max_tokens {sampling['max_tokens']} / "
+            f"temperature {sampling['temperature']:.2f} / "
+            f"top_p {sampling['top_p']:.2f} / top_k {sampling['top_k']} / "
+            f"min_p {sampling['min_p']:.2f} / "
+            f"重复惩罚 {sampling['repeat_penalty']:.2f} / "
+            f"频率惩罚 {sampling['frequency_penalty']:.2f} / "
+            f"存在惩罚 {sampling['presence_penalty']:.2f} / "
+            f"seed {seed if seed is not None else '随机'}"
+        )
 
     def _update_platform_status(self) -> None:
         mode = "视频反推" if self.media_mode_var.get() == "video" else "图像打标"
@@ -8252,8 +8494,13 @@ class CaptionApp:
             state=tk.DISABLED if is_lmstudio else "readonly"
         )
         self.sampling_reset_button.configure(state=sampling_state)
-        for control in self.sampling_control_widgets.values():
-            control.configure(state=sampling_state)
+        provider = API_PROVIDERS[self._provider_key()]
+        self._set_sampling_control_states(
+            self.sampling_control_keys,
+            is_local=is_local,
+            is_lmstudio=is_lmstudio,
+            supported=None if is_local else provider.supported_parameters,
+        )
         if is_lmstudio:
             self.sampling_support_var.set(
                 "LM Studio 使用服务端采样设置；工作台仅附加 "
@@ -8273,12 +8520,14 @@ class CaptionApp:
                 name
                 for name in (
                     "max_tokens", "temperature", "top_p", "top_k",
-                    "frequency_penalty", "presence_penalty", "seed",
+                    "min_p", "repeat_penalty", "frequency_penalty",
+                    "presence_penalty", "seed",
                 )
                 if name in provider.supported_parameters
             ]
             self.sampling_support_var.set(
-                "当前平台发送参数：" + " · ".join(supported)
+                "当前平台发送参数："
+                + " · ".join(SAMPLING_FIELD_META[name]["label"] for name in supported)
             )
         self._update_platform_status()
         self._refresh_single_platform_controls()
@@ -10219,6 +10468,16 @@ class CaptionApp:
             else:
                 secret = self.settings_store.get_api_key(provider_key)
             endpoint = route_var.get().strip()
+            model_key = DEFAULT_MODEL_KEY
+            if provider_key == DEFAULT_PROVIDER_KEY:
+                model_key = next(
+                    (
+                        key
+                        for key, model in MODELS.items()
+                        if model.label == model_var.get()
+                    ),
+                    DEFAULT_MODEL_KEY,
+                )
             if not secret and provider_key != "custom":
                 connection_state_var.set("●  请先填写 API Key")
                 connection_state_label.configure(style="StatusError.TLabel")
@@ -10237,6 +10496,7 @@ class CaptionApp:
                         provider_key,
                         secret,
                         api_endpoint=endpoint,
+                        model_key=model_key,
                     )
                     payload = {"ok": True, **result}
                 except Exception as error:
@@ -10977,8 +11237,28 @@ class CaptionApp:
         try:
             self.events.put_nowait((kind, payload))
         except queue.Full:
-            if kind != "log":
-                self.events.put((kind, payload), timeout=1)
+            # A very fast batch can produce status events faster than Tk can
+            # repaint.  Never let a full UI queue raise inside a worker (that
+            # used to turn a healthy caption into a task failure).  Progress
+            # is disposable; terminal events make room by discarding the
+            # oldest informational event.
+            if kind == "progress":
+                return
+            if kind in {"done", "fatal"}:
+                while True:
+                    try:
+                        self.events.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        self.events.put_nowait((kind, payload))
+                        return
+                    except queue.Full:
+                        continue
+            try:
+                self.events.put((kind, payload), timeout=0.15)
+            except queue.Full:
+                self._event_overflow_count += 1
 
     def scan_project(self) -> None:
         if self.controller_thread and self.controller_thread.is_alive():
@@ -11182,6 +11462,14 @@ class CaptionApp:
         provider = API_PROVIDERS[provider_key]
         api_model = self._api_model()
         api_endpoint = self.custom_endpoint_var.get().strip()
+        if provider_key == DEFAULT_PROVIDER_KEY:
+            # Refresh the visible route at task start as well as during model
+            # selection.  This covers an app that stayed open across a plan
+            # expiry; CaptionClient also re-evaluates the date defensively.
+            api_endpoint = MODELS[model_key].chat_url_for()
+            self.custom_endpoint_var.set(api_endpoint)
+            self.api_endpoint_by_provider[provider_key] = api_endpoint
+            self.billing_var.set(MODELS[model_key].billing_label())
         sampling = self._sampling_values()
         caption_style = self.caption_style_var.get()
         subject_filter = self.subject_filter_var.get().strip()
@@ -11211,6 +11499,8 @@ class CaptionApp:
         skip_existing = bool(self.skip_var.get()) and not force
         self._save_workspace_settings()
         self.active_task_context = context
+        self._batch_success_events = 0
+        self._batch_last_progress_log = 0.0
 
         def emit(kind: str, payload: dict) -> None:
             tagged = dict(payload)
@@ -11272,10 +11562,8 @@ class CaptionApp:
                 f"开始任务：{provider.label} / {api_model} / "
                 f"{MODELS[model_key].billing_label() if provider_key == DEFAULT_PROVIDER_KEY else provider.billing}"
             )
-            self.log(
-                f"采样：max_tokens {sampling['max_tokens']} / "
-                f"temperature {sampling['temperature']:.2f} / top_p {sampling['top_p']:.2f}"
-            )
+        if backend != "local" or local_runtime != "lmstudio":
+            self.log(self._sampling_log_summary(sampling))
         self.log(
             f"打标策略：{self.focus_label_var.get()} / "
             f"{'中文' if output_language == 'zh' else 'English'}"
@@ -11852,7 +12140,8 @@ class CaptionApp:
             item for _key, item in sorted(self.items.items(), key=lambda pair: pair[0].casefold())
             if self._visible(item)
         ]
-        for item in visible_items:
+        table_items = visible_items[:RESULT_TABLE_ITEM_LIMIT]
+        for item in table_items:
             key = str(item["path"])
             row = self.tree.insert(
                 "", tk.END,
@@ -11866,6 +12155,11 @@ class CaptionApp:
         ]
         self.gallery.set_items(gallery_items, self.selected_paths)
         self._sync_selection_widgets()
+        if len(visible_items) > RESULT_TABLE_ITEM_LIMIT:
+            self.log(
+                f"结果列表显示前 {RESULT_TABLE_ITEM_LIMIT} 项；"
+                "全部素材仍可通过缩略图分页、搜索和状态筛选访问"
+            )
 
     def _update_stats(self) -> None:
         failed = self.counts["failed"]
@@ -12156,11 +12450,35 @@ class CaptionApp:
                     character_count=character_count,
                     characters_per_second=speed,
                 )
-                self.log(
-                    f"{STATUS_TEXT[status]}：{self._relative_path(path)}"
-                    f"{metrics_text}"
-                    f"{(' | ' + detail[:300]) if detail else ''}"
-                )
+                should_log = status != "success"
+                if status == "success":
+                    self._batch_success_events += 1
+                    now = time.monotonic()
+                    # In a 100k-file run, inserting one Tk Text line per
+                    # result becomes the dominant cost.  Keep the first few
+                    # detailed lines, then emit a compact heartbeat every two
+                    # seconds (and at round numbers); failures remain
+                    # immediate and fully detailed.
+                    should_log = (
+                        self._batch_success_events <= 10
+                        or now - self._batch_last_progress_log >= 2.0
+                        or self._batch_success_events % 100 == 0
+                    )
+                    if should_log:
+                        self._batch_last_progress_log = now
+                if should_log:
+                    if status == "success" and self._batch_success_events > 10:
+                        message = (
+                            f"已完成 {self.counts.get('success', 0)} 项 / "
+                            f"成功：{self._relative_path(path)}{metrics_text}"
+                        )
+                    else:
+                        message = (
+                            f"{STATUS_TEXT[status]}：{self._relative_path(path)}"
+                            f"{metrics_text}"
+                            f"{(' | ' + detail[:300]) if detail else ''}"
+                        )
+                    self.log(message)
             elif kind == "progress":
                 completed = payload["completed"]
                 total = payload["total"]

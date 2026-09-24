@@ -319,6 +319,33 @@ class CoreTests(unittest.TestCase):
             self.assertEqual("none", payload["reasoning_effort"])
             self.assertNotIn("max_tokens", payload)
 
+    def test_responses_sampling_uses_supported_workbench_values(self):
+        client = core.CaptionClient(
+            core.MODELS[core.DEFAULT_MODEL_KEY],
+            "key",
+            core.CancellationToken(),
+            provider_key="volcengine",
+            sampling={
+                "max_tokens": 1700,
+                "temperature": 0.45,
+                "top_p": 0.78,
+                "frequency_penalty": 0.3,
+                "presence_penalty": 0.2,
+                "seed": 23,
+            },
+        )
+        self.assertEqual(
+            {
+                "max_output_tokens": 1700,
+                "temperature": 0.45,
+                "top_p": 0.78,
+                "frequency_penalty": 0.3,
+                "presence_penalty": 0.2,
+                "seed": 23,
+            },
+            client._responses_sampling_payload(),
+        )
+
     def test_current_provider_registry_contains_requested_visual_models(self):
         expected = {
             "google": (
@@ -378,6 +405,89 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual("https://example.test/v1/models", calls[0][1])
         self.assertNotIn("Authorization", calls[0][2]["headers"])
+
+    def test_volcengine_connection_uses_selected_model_route(self):
+        calls = []
+
+        def sender(method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return FakeResponse(payload={"data": []})
+
+        core.test_provider_connection(
+            "volcengine",
+            "test-key",
+            core.HttpTransport(sender),
+            model_key="seed-2.1-pro",
+        )
+        self.assertEqual(
+            f"{core.CODING_BASE_URL}/models",
+            calls[0][1],
+        )
+        calls.clear()
+        core.test_provider_connection(
+            "volcengine",
+            "test-key",
+            core.HttpTransport(sender),
+            model_key="seed-2.1-lite",
+        )
+        self.assertEqual(
+            f"{core.CODING_BASE_URL}/models",
+            calls[0][1],
+        )
+        calls.clear()
+        # A concrete post-migration ModelOption verifies the route helper;
+        # the client itself remains date-aware through chat_url_for().
+        real_date = core.date
+        expired = core.ModelOption(
+            "expired",
+            "过期测试模型",
+            "expired-model",
+            core.CODING_CHAT_URL,
+            "Coding Plan",
+            real_date(2026, 10, 9),
+            core.STANDARD_CHAT_URL,
+            "按量计费",
+        )
+        with mock.patch.dict(core.MODELS, {"expired": expired}):
+            with mock.patch.object(core, "date") as mocked_date:
+                mocked_date.today.return_value = real_date(2026, 10, 9)
+                core.test_provider_connection(
+                    "volcengine",
+                    "test-key",
+                    core.HttpTransport(sender),
+                    model_key="expired",
+                )
+        self.assertEqual(
+            f"{core.STANDARD_BASE_URL}/models",
+            calls[0][1],
+        )
+
+    def test_http_transport_reuses_one_session_per_worker_thread(self):
+        created = []
+
+        class Session:
+            def __init__(self):
+                self.closed = False
+                created.append(self)
+
+            def request(self, method, url, **kwargs):
+                return FakeResponse(payload={"ok": True})
+
+            def close(self):
+                self.closed = True
+
+        with mock.patch.object(core.requests, "Session", Session):
+            transport = core.HttpTransport()
+            token = core.CancellationToken()
+            transport.request(
+                "GET", "https://example.test/a", token=token, api_key=""
+            )
+            transport.request(
+                "GET", "https://example.test/b", token=token, api_key=""
+            )
+            self.assertEqual(1, len(created))
+            transport.close()
+            self.assertTrue(created[0].closed)
 
     def test_lmstudio_model_discovery_uses_local_models_endpoint(self):
         calls = []
@@ -825,8 +935,10 @@ class CoreTests(unittest.TestCase):
         expected = {
             "seed-2.0-pro": core.CODING_CHAT_URL,
             "seed-1.6-vision": core.CODING_CHAT_URL,
-            "seed-2.1-pro": core.STANDARD_CHAT_URL,
+            "seed-2.1-pro": core.CODING_CHAT_URL,
             "seed-2.1-pro-turbo": core.CODING_CHAT_URL,
+            "seed-2.1-lite": core.CODING_CHAT_URL,
+            "seed-2.0-lite": core.CODING_CHAT_URL,
         }
         with tempfile.TemporaryDirectory() as directory:
             image_path = Path(directory) / "sample.jpg"
@@ -843,14 +955,37 @@ class CoreTests(unittest.TestCase):
                 )
                 self.assertEqual("caption", client.caption_image(image_path, "prompt"))
                 self.assertEqual(core.MODELS[model_key].chat_url_for(), calls[0][1])
-                if model_key != "seed-2.0-pro" or core.date.today() < core.SEED_2_0_PLAN_END_DATE:
+                if model_key not in {"seed-2.0-pro", "seed-2.1-lite", "seed-2.0-lite"}:
                     self.assertEqual(expected_url, calls[0][1])
                 self.assertEqual(core.MODELS[model_key].model_id, calls[0][2]["json"]["model"])
+
+    def test_volcengine_base_urls_build_public_routes(self):
+        self.assertEqual(
+            "https://ark.cn-beijing.volces.com/api/coding/v3",
+            core.CODING_BASE_URL,
+        )
+        self.assertEqual(
+            "https://ark.cn-beijing.volces.com/api/v3",
+            core.STANDARD_BASE_URL,
+        )
+        self.assertEqual(
+            f"{core.CODING_BASE_URL}/chat/completions",
+            core.CODING_CHAT_URL,
+        )
+        self.assertEqual(
+            f"{core.STANDARD_BASE_URL}/chat/completions",
+            core.STANDARD_CHAT_URL,
+        )
 
     def test_coding_plan_transition_and_turbo_model_are_date_aware(self):
         legacy = core.MODELS["seed-2.0-pro"]
         turbo = core.MODELS["seed-2.1-pro-turbo"]
+        lite_21 = core.MODELS["seed-2.1-lite"]
+        lite_20 = core.MODELS["seed-2.0-lite"]
 
+        self.assertEqual("doubao-seed-2-1-pro-260915", core.MODELS["seed-2.1-pro"].model_id)
+        self.assertEqual("doubao-seed-2-1-lite-260915", lite_21.model_id)
+        self.assertEqual("doubao-seed-2-0-lite-260428", lite_20.model_id)
         self.assertEqual("doubao-seed-2-1-turbo-260628", turbo.model_id)
         self.assertEqual("豆包 Seed 2.1 Turbo", turbo.label)
         self.assertEqual(core.CODING_CHAT_URL, turbo.chat_url_for(core.date(2026, 8, 8)))
@@ -862,6 +997,34 @@ class CoreTests(unittest.TestCase):
         )
         self.assertEqual(core.STANDARD_CHAT_URL, legacy.chat_url_for(core.date(2026, 8, 8)))
         self.assertEqual("按量计费", legacy.billing_label(core.date(2026, 8, 8)))
+
+        self.assertEqual(core.CODING_CHAT_URL, core.MODELS["seed-2.1-pro"].chat_url_for(core.date(2026, 10, 9)))
+        self.assertEqual("Coding Plan", core.MODELS["seed-2.1-pro"].billing_label(core.date(2026, 10, 9)))
+        for model in (lite_21, lite_20):
+            self.assertEqual(core.CODING_CHAT_URL, model.chat_url_for(core.date(2026, 10, 8)))
+            self.assertEqual("Coding Plan（10月9日迁移）", model.billing_label(core.date(2026, 10, 8)))
+            self.assertEqual(core.STANDARD_CHAT_URL, model.chat_url_for(core.date(2026, 10, 9)))
+            self.assertEqual("按量计费", model.billing_label(core.date(2026, 10, 9)))
+
+    def test_builtin_route_ignores_stale_saved_endpoint_after_plan_expiry(self):
+        model = core.ModelOption(
+            "expiring",
+            "临时模型",
+            "expiring-model",
+            core.CODING_CHAT_URL,
+            "Coding Plan",
+            core.date.today(),
+            core.STANDARD_CHAT_URL,
+            "按量计费",
+        )
+        client = core.CaptionClient(
+            model,
+            "key",
+            core.CancellationToken(),
+            provider_key=core.DEFAULT_PROVIDER_KEY,
+            api_endpoint=core.CODING_CHAT_URL,
+        )
+        self.assertEqual(core.STANDARD_CHAT_URL, client._chat_url())
 
     def test_small_video_uses_model_route_and_correct_mime(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -877,7 +1040,7 @@ class CoreTests(unittest.TestCase):
                 core.MODELS["seed-2.1-pro"], "key", core.CancellationToken(), core.HttpTransport(sender)
             )
             self.assertEqual("video caption", client.caption_video(video_path, "prompt"))
-            self.assertEqual(core.STANDARD_CHAT_URL, calls[0][0])
+            self.assertEqual(core.CODING_CHAT_URL, calls[0][0])
             data_url = calls[0][1]["json"]["messages"][0]["content"][0]["video_url"]["url"]
             self.assertTrue(data_url.startswith("data:video/quicktime;base64,"))
 
@@ -1162,10 +1325,18 @@ class CoreTests(unittest.TestCase):
             model_folder = root / "local-model"
             model_folder.mkdir()
             Image.new("RGB", (24, 24), "white").save(image_path)
+            captured = {}
 
             class FakeLocalClient:
-                def __init__(self, folder, token):
+                def __init__(
+                    self, folder, token, *, sampling,
+                    enable_mtp, remove_thinking_tags,
+                ):
                     self.folder = folder
+                    self.sampling = sampling
+                    self.enable_mtp = enable_mtp
+                    self.remove_thinking_tags = remove_thinking_tags
+                    captured["sampling"] = sampling
 
                 def caption_image(self, path, prompt):
                     self.assertions = (path, prompt)
@@ -1185,9 +1356,21 @@ class CoreTests(unittest.TestCase):
                         labeling_focus="style",
                         output_language="en",
                         trigger_word="qianyi_style",
+                        sampling={
+                            "max_tokens": 777,
+                            "temperature": 0.55,
+                            "top_p": 0.72,
+                            "top_k": 31,
+                            "frequency_penalty": 0.25,
+                            "presence_penalty": 0.15,
+                            "seed": 19,
+                        },
                     )
 
             self.assertEqual(1, summary.success)
+            self.assertEqual(777, captured["sampling"]["max_tokens"])
+            self.assertEqual(0.55, captured["sampling"]["temperature"])
+            self.assertEqual(19, captured["sampling"]["seed"])
             self.assertEqual(
                 "qianyi_style, cinematic lighting",
                 core.caption_path_for(image_path).read_text(encoding="utf-8"),
@@ -1288,6 +1471,40 @@ class CoreTests(unittest.TestCase):
                     core.CancellationToken(),
                 )
 
+    def test_hf_local_client_keeps_workbench_sampling_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text("{}", encoding="utf-8")
+            client = core.LocalCaptionClient(
+                root,
+                core.CancellationToken(),
+                sampling={
+                    "max_tokens": 777,
+                    "temperature": 0.55,
+                    "top_p": 0.72,
+                    "top_k": 31,
+                    "repeat_penalty": 1.05,
+                    "min_p": 0.0,
+                    "frequency_penalty": 0.25,
+                    "presence_penalty": 0.15,
+                    "seed": 19,
+                },
+            )
+            self.assertEqual(
+                {
+                    "max_tokens": 777,
+                    "temperature": 0.55,
+                    "top_p": 0.72,
+                    "top_k": 31,
+                    "repeat_penalty": 1.05,
+                    "min_p": 0.0,
+                    "frequency_penalty": 0.25,
+                    "presence_penalty": 0.15,
+                    "seed": 19,
+                },
+                client.sampling,
+            )
+
     def test_llama_cpp_server_command_contains_gguf_and_mmproj(self):
         client = core.LlamaCppCaptionClient.__new__(
             core.LlamaCppCaptionClient
@@ -1385,6 +1602,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(0.25, payload["temperature"])
         self.assertEqual(0.85, payload["top_p"])
         self.assertEqual(20, payload["top_k"])
+        self.assertEqual(1.05, payload["repeat_penalty"])
+        self.assertEqual(0.0, payload["min_p"])
         self.assertEqual(0.15, payload["frequency_penalty"])
         self.assertEqual(0.2, payload["presence_penalty"])
         self.assertEqual(7, payload["seed"])
@@ -1850,6 +2069,30 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(100, len(state["items"]))
             self.assertEqual("completed", state["status"])
             self.assertLessEqual(write_json.call_count, 2)
+
+    def test_large_project_journal_bounds_state_and_resumes_from_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "media"
+            media.mkdir()
+            with mock.patch.object(core, "JOURNAL_STATE_ITEM_LIMIT", 4):
+                journal = core.ProjectJournal(media, root / "appdata")
+                journal.start({"mode": "image"})
+                for index in range(core.JOURNAL_STATE_ITEM_LIMIT + 8):
+                    path = media / f"image-{index:05d}.jpg"
+                    Image.new("RGB", (2, 2)).save(path)
+                    journal.record(path, "pending", "等待处理")
+                core.write_caption(media / "image-00000.jpg", "done")
+                journal.record(media / "image-00000.jpg", "success", "done")
+                journal.finish("stopped", {"total": core.JOURNAL_STATE_ITEM_LIMIT + 8})
+
+            state = json.loads(journal.state_path.read_text(encoding="utf-8"))
+            self.assertTrue(state["items_truncated"])
+            self.assertEqual(13, state["item_count"])
+            self.assertLessEqual(len(state["items"]), 4)
+            incomplete = core.load_incomplete_paths(media, "image", root / "appdata")
+            self.assertNotIn(media / "image-00000.jpg", incomplete)
+            self.assertEqual(11, len(incomplete))
 
     def test_stale_running_project_is_reported_as_interrupted(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -49,8 +49,8 @@ class GuiTests(unittest.TestCase):
 
         geometry = gui.configure_main_window(root)
 
-        self.assertEqual("1720x1200+420+120", geometry)
-        root.geometry.assert_called_once_with("1720x1200+420+120")
+        self.assertEqual("1780x1200+390+120", geometry)
+        root.geometry.assert_called_once_with("1780x1200+390+120")
         root.minsize.assert_called_once_with(1024, 720)
         root.state.assert_not_called()
 
@@ -1346,6 +1346,10 @@ class GuiTests(unittest.TestCase):
                 app.temperature_var.set(0.55)
                 app.top_p_var.set(0.75)
                 app.top_k_var.set(32)
+                app.min_p_var.set(0.04)
+                app.repeat_penalty_var.set(1.08)
+                app.frequency_penalty_var.set(0.2)
+                app.presence_penalty_var.set(0.1)
                 app.seed_var.set("123")
                 app.remove_thinking_tags_var.set(True)
                 with mock.patch.object(gui, "BatchRunner", FakeRunner):
@@ -1364,6 +1368,10 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(1400, captured["sampling"]["max_tokens"])
                 self.assertEqual(0.55, captured["sampling"]["temperature"])
                 self.assertEqual(32, captured["sampling"]["top_k"])
+                self.assertEqual(0.04, captured["sampling"]["min_p"])
+                self.assertEqual(1.08, captured["sampling"]["repeat_penalty"])
+                self.assertEqual(0.2, captured["sampling"]["frequency_penalty"])
+                self.assertEqual(0.1, captured["sampling"]["presence_penalty"])
                 self.assertEqual(123, captured["sampling"]["seed"])
                 self.assertTrue(captured["remove_thinking_tags"])
             finally:
