@@ -4,8 +4,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?logo=windows)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-99%20passed-35B46F)](./tests)
-[![Version](https://img.shields.io/badge/Release-v3.6.8-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
+[![Tests](https://img.shields.io/badge/Tests-regression%20suite-35B46F)](./tests)
+[![Version](https://img.shields.io/badge/Release-v3.6.9-285C96)](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest)
 
 > 公开仓库与 Release 已清空 API Key、自定义接口值、用户提示词和提示词预设。用户在软件内填写的密钥使用 Windows DPAPI 分平台加密，只保存在当前 Windows 账户的本地应用目录。
 
@@ -13,6 +13,8 @@
 
 - [图文使用手册](docs/USER_GUIDE.md)：从首次配置到扫描、打标、复核、导出和应用内更新；
 - [完整更新记录](CHANGELOG.md)：v3.3 至今的每次公开版本变化；
+- [打标准确性与内容识别](docs/CAPTION_QUALITY_GUIDE.md)：可导入的客观反推模板、独立内容审核模板及保真提速方案；
+- [Strata 模型与采样](docs/STRATA_MODELS_AND_SAMPLING.md)：三档官方模型下载、文件放置、本地/API 推荐参数与适用范围；
 - [安全与隐私说明](SECURITY.md)：凭据、模板、本地数据、网络访问和发布前检查；
 - [Windows Releases](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases)：下载、版本说明与 SHA-256。
 
@@ -54,8 +56,8 @@
 | 双模式检查器 | 右侧在当前素材和任务设置间切换；当前素材内集中复核标注结果、提示词和运行日志。 |
 | 固定任务栏 | 开始、停止、重试、处理选中、批处理、导出、进度和统计始终固定在窗口底部。 |
 | 系统说明与更新 | 内置功能说明、当前版本和更新日志；发现新版本后可在软件内下载、校验、覆盖并自动重启。 |
-| 多 API 平台 | 内置火山引擎、OpenAI、Google、月之暗面、千问和 SiliconFlow，并支持用户填写 OpenAI 兼容 Base URL、模型 ID 与 API Key。 |
-| 三种本地运行方式 | 本地后端可选择 Hugging Face 模型目录、LM Studio 本地服务或 llama.cpp 原生 GGUF；GGUF 模式自动管理 llama-server 生命周期。 |
+| 多 API 平台 | 内置火山引擎、OpenAI、Google、月之暗面、千问、SiliconFlow、DeepSeek 和智谱；支持选择套餐/通用/地区接口，并支持手填模型 ID 和自定义 OpenAI 兼容接口。 |
+| Strata 本地视觉 | 本地入口统一为 Strata Qwen4 原生 `.strata` 视觉模型，支持独立准备内核、匹配视觉塔与 PLE、加载/卸载模型；系统说明提供三档官方模型及放置指南。 |
 | 推理输出控制 | 平台设置提供 MTP 加速与思考标签清理滑块；兼容本地模型可启用原生 MTP，所有后端均可清理最终标注中的思考区块。 |
 | 常驻硬件状态 | 底部持续显示 CPU、内存和 NVIDIA GPU 利用率/显存；采集在后台线程中完成，不阻塞界面。 |
 | 可恢复的批处理 | 跳过已有有效 TXT，失败项独立记录并可重试；停止任务后再次运行不会浪费已经完成的结果。 |
@@ -73,7 +75,7 @@
 
 1. 在项目中心添加一个媒体目录。
 2. 进入图像打标或视频反推，在右侧“任务设置”中选择输出格式、语言、训练侧重点、触发词和并发数。
-3. 在“平台设置”中选择外部 API、Hugging Face 本地目录、LM Studio 本地服务或 llama.cpp 原生 GGUF；内置 API 的 Base URL 由系统提供。
+3. 在“平台设置”中选择外部 API 或 Strata 本地视觉；内置 API 的 Base URL 由系统提供。
 4. 在提示词页自行编写或导入系统模板，并按任务需要填写用户要求。公开版首次启动时模板库为空。
 5. 点击“扫描”，先处理缺少 TXT、无效 TXT、孤立 TXT 和重名输出冲突。
 6. 点击“开始任务”或只处理当前筛选/选中的素材。
@@ -130,7 +132,7 @@ dataset/
 - 视频任务按需启动独立媒体 Worker。检测到 FFprobe 时会先验证视频流和容器完整性；没有媒体工具时安全降级为平台原生视频输入。
 - Worker 已提供 FFmpeg 抽帧和单声道 16 kHz WAV 音频提取接口，为后续本地视频模型与语音理解能力预留统一引擎。
 - 请求层根据平台能力过滤采样字段。例如 OpenAI 不发送 `top_k`，避免因不支持的参数导致整批失败。
-- Hugging Face 与 llama.cpp 使用工作台内的 Max Tokens、Temperature、Top P、Top K、Min P、重复惩罚、频率/存在惩罚和 Seed；外部 API 按供应商能力发送对应数值。LM Studio 沿用服务端的采样设置，工作台仅附加 768-token 打标输出安全上限，保留思考时上限为 1536 tokens。
+- Strata 使用工作台内的 Max Tokens、Temperature、Top P、Top K、Min P、重复惩罚、频率/存在惩罚和 Seed，并提供独立思考强度和惩罚窗口；外部 API 按供应商能力发送对应数值，不能使用的项置灰。
 
 ### 复核与整理
 
@@ -143,27 +145,32 @@ dataset/
 
 | API 平台 | 默认模型 | 接口 |
 | --- | --- | --- |
-| 火山引擎 | 豆包 Seed 系列 | 按模型和到期日期自动选择 Coding Plan 或标准接口 |
-| OpenAI | `gpt-5.6-terra` | `https://api.openai.com/v1/chat/completions` |
-| Google | `gemini-3.7-flash` | Google OpenAI 兼容接口 |
-| 月之暗面 | `kimi-k3` | Moonshot OpenAI 兼容接口 |
-| 千问 | `qwen3.8-max` | 阿里云百炼兼容接口 |
+| 火山引擎 | 豆包 Seed 2.1 Pro | 用户选择 Coding Plan 或通用 API，同步模型 ID |
+| OpenAI | `gpt-6.2-sol` | `https://api.openai.com/v1/chat/completions` |
+| Google | `gemini-4-neon` | Google OpenAI 兼容接口 |
+| 月之暗面 | `kimi-k3.1-pro` | Moonshot 中国内地或国际接口 |
+| 千问 | `qwen4-max` | 阿里云百炼通用 API、地区接口或 Coding Plan |
 | SiliconFlow | `Qwen/Qwen3.6-35B-A3B` | `https://api.siliconflow.cn/v1/chat/completions` |
+| DeepSeek | `deepseek-flash` | `https://api.deepseek.com/v1/chat/completions` |
+| 智谱 | `glm-5.4` | 通用 API 或 Coding Plan |
 | 自定义 | 用户填写模型 ID | 用户填写 OpenAI 兼容 Base URL |
 
-| 界面模型 | 模型 ID | 请求地址 | 用量标签 |
-| --- | --- | --- | --- |
-| 豆包 Seed 2.1 Pro | `doubao-seed-2-1-pro-260915` | `/api/coding/v3/chat/completions` | Coding Plan |
-| 豆包 Seed 2.1 Lite | `doubao-seed-2-1-lite-260915` | `/api/coding/v3/chat/completions`，2026-10-09 起 `/api/v3/chat/completions` | Coding Plan，10月9日迁移 |
-| 豆包 Seed 2.0 Lite | `doubao-seed-2-0-lite-260428` | `/api/coding/v3/chat/completions`，2026-10-09 起 `/api/v3/chat/completions` | Coding Plan，10月9日迁移 |
-| 豆包 Seed 2.1 Turbo | `doubao-seed-2-1-turbo-260628` | `/api/coding/v3/chat/completions` | Coding Plan |
-| MiniMax M3 | `MiniMax-M3` | `/api/coding/v3/chat/completions` | Coding Plan |
-| 豆包 Seed 1.6 Vision | `doubao-seed-1-6-251015` | `/api/coding/v3/chat/completions` | Coding Plan |
-| 豆包 Seed 2.0 Pro | `doubao-seed-2-0-pro-260215` | `/api/v3/chat/completions` | 按量计费 |
+| 界面模型 | 通用 API 模型 ID | Coding Plan 模型 ID |
+| --- | --- | --- |
+| 豆包 Seed Evolving | `doubao-seed-evolving` | `doubao-seed-evolving` |
+| 豆包 Seed 2.1 Pro | `doubao-seed-2-1-pro-260915` | `doubao-seed-2.1-pro` |
+| 豆包 Seed 2.1 Lite | `doubao-seed-2-1-lite-260915` | `doubao-seed-2.1-lite` |
+| 豆包 Seed 2.0 Mini | `doubao-seed-2-0-mini-260428` | `doubao-seed-2.0-mini` |
+| 豆包 Seed 2.1 Turbo | `doubao-seed-2-1-turbo-260628` | 不在当前套餐推荐列表 |
+| 豆包 Seed 2.0 Lite | `doubao-seed-2-0-lite-260428` | 不在当前套餐推荐列表 |
+| GLM 5.4 | `glm-5-4-261123` | `glm-5.4` |
+| Kimi K3.1 Pro | `kimi-k3-1-pro-261024` | `kimi-k3.1-pro` |
 
 火山引擎的两个根地址由程序内置，不需要用户填写：Coding Plan 使用
 `https://ark.cn-beijing.volces.com/api/coding/v3`，标准推理使用
-`https://ark.cn-beijing.volces.com/api/v3`。Lite 模型在 2026 年 10 月 9 日起自动改走标准地址，避免继续请求已下线的 Coding Plan 路由。
+`https://ark.cn-beijing.volces.com/api/v3`。在左侧或完整设置中选择“接口类型”，程序同步模型列表与实际请求地址。套餐用尽或失败时不会自动切换为按量 API；用户可以自行填写账户可用的视觉模型 ID。
+
+完整路由、官方来源、模型下线与密钥分离说明见 [API 接口与视觉模型维护](docs/API_PROVIDER_CATALOG.md)。模型清单核对日期为 2026-12-12，不在后台自动抓取并修改模型。
 
 ## 安全与隐私
 
@@ -173,6 +180,7 @@ dataset/
 - 平台设置页按服务商只显示脱敏占位符；清空密钥会删除对应 DPAPI 密文，火山引擎还会清理旧版配置中的明文残留。
 - 普通设置 JSON 只保存模型 ID、采样参数等非敏感设置，不保存 API Key 或认证头。
 - HTTP 错误日志会清理 Bearer Key，并保留请求 ID 便于排查。
+- 火山官方接口与本机 LM Studio/llama.cpp 接口直接连接，不受失效的系统代理或旧代理端口影响；其他接口继续沿用当前代理环境，软件不会更改系统代理设置。
 - 项目运行状态、失败清单和日志位于 `%LOCALAPPDATA%\MediaCaptionTool`。
 - 媒体 Worker 只绑定 `127.0.0.1` 随机端口，认证令牌通过子进程环境传递，不写入配置文件；输入和输出必须位于本次任务授权目录。
 - 每日自动备份只包含设置和项目元数据，默认排除所有 DPAPI 凭据文件；诊断包进一步移除密钥字段、完整标签正文和媒体内容。
@@ -184,7 +192,7 @@ dataset/
 
 ## 下载与运行
 
-无需 Python 的用户可从 [GitHub Releases](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest) 下载 Windows 品鉴包，解压后运行 EXE。
+无需 Python 的用户可从 [GitHub Releases](https://github.com/wozhendemeiyou/qianyi-media-caption-tool/releases/latest) 下载 Windows 单文件 EXE，放入任意可写目录后直接运行，无需携带项目文件夹。
 
 源码运行需要 Python 3.12：
 
@@ -202,37 +210,17 @@ python -m venv .venv312
 
 ## 本地模型
 
-“外部 API / 本地模型”可在任务开始前切换。本地后端目前支持图片，视频仍使用外部 API，并提供三种运行方式：
+“外部 API / 本地模型”可在任务开始前切换。新选择菜单的本地入口统一为 **Strata**，当前支持 Windows NVIDIA 上的 Qwen4 原生 `.strata` 图片视觉路径；视频仍使用外部 API。旧 HF、LM Studio 和 llama.cpp 的配置保留用于兼容，不删除原模型。
 
-- **Hugging Face 本地目录**：加载用户指定目录中的视觉语言模型，目录必须包含 `config.json`。支持 Accelerate 自动设备分配和低内存加载；同一模型实例的生成阶段会串行保护，避免多线程同时争抢显存，文件读取与预处理仍可并行。
-- **LM Studio 本地服务**：默认连接 `http://localhost:1234/v1`。点击“刷新列表”读取已下载的视觉模型，从只读下拉框选择后点击“加载模型”；加载成功后按钮自动切换为“卸载模型”，卸载时会清除该模型的全部已加载实例。不需要选择 Hugging Face 目录或填写 API Key。
-- LM Studio 提供“低显存安全（推荐）”“纯 CPU（最稳定）”和“沿用 LM Studio 预设”三种加载策略。推荐策略会明确应用 10% GPU Offload、8192 上下文、并行 1 并关闭 MTP，避免复用旧的高显存预设；该策略只管理模型资源，Temperature、Top P、Seed 等采样参数仍由 LM Studio 控制。
-- 工作台会读取当前 LM Studio 实例的真实上下文、并行数、MTP 和推理能力。开启“移除思考标签”时会在请求阶段关闭思考，并附加 768-token 输出安全上限；保留思考时上限为 1536 tokens。读取超时保持 600 秒。
-- LM Studio 图片请求会将最长边限制为 1280 像素以降低视觉 tokens 和显存压力；若后端进程退出、显存不足、只返回思考内容或输出被截断，工作台会显示对应中文原因且不写入 TXT。
-- 若模型连续返回 `?`、替换字符或单一重复字符，任务会明确提示先恢复 LM Studio 默认或已验证的加载/采样参数；仍异常时再检查模型、Tokenizer、量化文件与 mmproj，不会把退化输出写入 TXT。
+在系统说明选择 Compact、Balanced 或 Ultra 下载档位，按[模型与采样指南](docs/STRATA_MODELS_AND_SAMPLING.md)放置主模型、视觉塔、PLE 和完整分词器。选中主模型后自动匹配配套组件，点击“准备 / 更新内核”后加载；运行库单独下载并校验，不随 EXE 打包。原始官方分词器会在独立会话目录转换，源文件保持不变。
 
-- **llama.cpp 原生 GGUF**：选择 `llama-server.exe`、GGUF 主模型和匹配的 `mmproj*.gguf`。任务开始时工作台自动分配本地端口并启动 llama-server，任务结束、停止或启动失败时自动关闭；上下文长度和 GPU 层数可在平台设置中调整。该模式不依赖 LM Studio，也不会产生 API 费用。
+主工作区和单次反推共用采样面板，提供逐项悬停说明和按后端能力区分的推荐起点。Strata 请求携带当前采样、思考强度、惩罚窗口与 MTP 设置；API 只发送所选接口支持的字段。开启 MTP 需要匹配的 MTP 文件。思考强度控制生成，“移除思考标签”控制结果清理，两者独立。
 
-使用该模式前，请准备与显卡/CPU 匹配的 Windows llama.cpp 发行包，并在平台设置中选择其中的 `llama-server.exe`。主模型和 `mmproj` 应来自同一视觉模型版本；选择主模型后，若同目录只有一个 `mmproj*.gguf`，工作台会自动填入它。
-
-三种本地方式的并发数都由用户在任务设置中决定。界面会持续提示显存与内存风险，建议先使用 1，并根据硬件资源和模型稳定性逐步提高。
-
-- “启用 MTP”仅对 Hugging Face 模式中包含原生 MTP 预测层、且当前 Transformers 版本支持 `use_mtp` 的本地模型生效；不兼容时自动使用普通生成。LM Studio 与 llama.cpp 的推理加速由各自运行时管理。
-- “移除思考标签”默认开启：兼容平台会尽量关闭思考输出，客户端还会清除 `<think>`、`<thinking>`、`<analysis>` 与 `<reasoning>` 区块，避免训练 TXT 混入推理过程。
-
-根据显卡环境安装 PyTorch 后，再安装本地模型依赖：
-
-```powershell
-.\.venv312\Scripts\python.exe -m pip install -r requirements-local.txt
-```
-
-模型需要兼容 `AutoProcessor`，以及 `AutoModelForImageTextToText`、`AutoModelForVision2Seq` 或自定义 `AutoModelForCausalLM` 加载接口。
+并发仍由用户决定，建议本地从 1 开始观察显存与内存。输出被拒绝、截断或为空均按失败处理，不生成或覆盖 TXT。目前实机验证的是 Balanced 衍生模型的合成图片识别，其他档位和真实数据集质量仍需自行小批量评估。
 
 ## 测试与压力验证
 
-所有自动化测试和压力测试均使用模拟接口，不访问付费 API。
-
-当前版本共 99 项自动化测试通过，并额外使用真实 FFmpeg 验证带音轨视频、静音视频和纯音频片段输出。
+当前版本 167 项自动化测试及 69 个子测试通过。云端请求使用模拟接口，不访问付费 API；另行进行了真实 Strata 视觉推理与 FFmpeg 音视频验证。完整覆盖范围、结果及限制见[3.6.9 测试报告](docs/TEST_REPORT_3.6.9.md)。
 
 ```powershell
 .\.venv312\Scripts\python.exe -m unittest discover -s tests -v
@@ -241,22 +229,22 @@ python -m venv .venv312
 .\.venv312\Scripts\python.exe tools\stress_test.py --profile standard
 ```
 
-2026-08-10 标准档结果：
+2026-12-12 标准档结果：
 
 | 场景 | 规模 | 结果 |
 | --- | --- | --- |
 | 大目录扫描 | 10,000 个有效媒体、50 个坏文件、100 个孤立 TXT | 通过 |
 | 并发批处理 | 2,000 项、10 并发、模拟失败 | 通过，峰值活跃请求 10 |
-| 负载中取消 | 2,000 项 | 通过，取消延迟 0.459 秒 |
+| 负载中取消 | 2,000 项 | 通过，取消延迟 0.185 秒 |
 | JSONL/CSV 导出 | 10,000 条 | 通过 |
 | 最坏重复图聚类 | 1,500 张同组图片 | 通过 |
 
-标准档总耗时 57.299 秒，峰值 RSS 79.62 MB；完整报告见 [`docs/stress-report.json`](docs/stress-report.json)。这验证的是本地处理路径，不代表各平台账户的服务端限流或配额容量。
+标准档总耗时 66.936 秒，峰值 RSS 79.15 MB；完整报告见 [`docs/stress-report.json`](docs/stress-report.json)。这验证的是本地处理路径，不代表各平台账户的服务端限流、配额容量或几十万张数据的实际耗时。
 
 ## 构建 Windows EXE
 
 ```powershell
-.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.8.spec
+.\.venv312\Scripts\pyinstaller.exe --noconfirm MediaCaptionTool-3.6.9.spec
 ```
 
 构建配置只收集运行所需代码与视觉资源，不打入 API Key、用户设置、项目记录或本地模型权重。如果存在 `assets/media/`，构建时会一并收集 FFmpeg 媒体组件。
@@ -272,7 +260,7 @@ python -m venv .venv312
 ├── media_caption_core.py         # 扫描、模型路由、HTTP、日志与批任务
 ├── media_caption_worker.py       # 按需媒体 Worker、安全通信与 FFmpeg 接口
 ├── media_caption_tool_v3.py      # Tkinter 桌面工作台
-├── MediaCaptionTool-3.6.8.spec   # PyInstaller 单文件构建
+├── MediaCaptionTool-3.6.9.spec   # PyInstaller 单文件构建
 ├── CHANGELOG.md                  # 每次公开版本的完整更新记录
 ├── SECURITY.md                   # 凭据、模板、本地数据与发布边界
 ├── requirements.txt              # 基础依赖

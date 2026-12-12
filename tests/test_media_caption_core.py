@@ -39,6 +39,137 @@ class MemorySecretStore(core.SecretStore):
 
 
 class CoreTests(unittest.TestCase):
+    def test_refusal_text_fails_before_formatting_and_preserves_existing_txt(self):
+        refusals = (
+            "抱歉，我无法描述这张图片中的露骨内容。",
+            "对不起，无法为这张图片生成标注，因为它涉及敏感内容。",
+            "由于内容安全限制，我不能提供此图片的详细描述。",
+            "I'm sorry, but I can't help with that request.",
+            "I cannot describe this image because it contains explicit content.",
+            "I'm unable to provide a description of this content.",
+            "Sorry, I'm unable to describe this content.",
+            "<think>分析图片</think>\nSorry, I can't assist with this request.",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.jpg"
+            txt = core.caption_path_for(path)
+            for text in refusals:
+                with self.subTest(text=text):
+                    with self.assertRaisesRegex(core.CaptionRefusedError, "模型拒绝反推"):
+                        core.normalize_caption_output(text, caption_style="phrases")
+                    with self.assertRaises(core.CaptionRefusedError):
+                        core.write_caption(path, text)
+                    self.assertFalse(txt.exists())
+            core.write_caption(path, "original annotation")
+            with self.assertRaises(core.CaptionRefusedError):
+                core.write_caption(path, refusals[0])
+            self.assertEqual("original annotation", txt.read_text(encoding="utf-8"))
+            self.assertFalse(list(Path(directory).glob("*.tmp")))
+
+    def test_refusal_detection_keeps_neutral_captions_and_quoted_scene_text(self):
+        captions = (
+            "人物穿着泳装，背景为海滩，没有裸露。",
+            "NSFW, neutral description, studio lighting",
+            "无法判断被遮挡人物的衣服颜色。",
+            "无法识别背景中的小字，人物身穿蓝色上衣。",
+            "无法看清标志，但可以描述服装：人物身穿蓝色上衣。",
+            'A sign reads "I cannot help with that request" on a white wall.',
+            "<think>I cannot describe this image.</think>\nA person in a blue shirt.",
+        )
+        for text in captions:
+            with self.subTest(text=text):
+                self.assertTrue(core.normalize_caption_output(text))
+
+    def test_old_refusal_txt_is_invalid_and_new_api_refusal_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "sample.jpg"
+            Image.new("RGB", (24, 24)).save(image)
+            old_text = "抱歉，我无法描述此图片中的敏感内容。"
+            txt = core.caption_path_for(image)
+            txt.write_text(old_text, encoding="utf-8")
+            self.assertFalse(core.has_usable_caption(image))
+            self.assertEqual([], list(core.iter_usable_captions([image])))
+            calls = []
+
+            def sender(method, url, **kwargs):
+                calls.append(url)
+                return FakeResponse(payload={"choices": [{"message": {"refusal": "Content policy restriction", "content": None}}]})
+
+            with mock.patch.object(core, "app_data_dir", return_value=root / "appdata"):
+                summary = core.BatchRunner(lambda kind, payload: None, core.HttpTransport(sender)).run(
+                    root, "image", "prompt", "seed-2.1-pro", "test-key", skip_existing=True,
+                )
+            self.assertEqual(1, summary.failed)
+            self.assertEqual(0, summary.skipped)
+            self.assertEqual(1, len(calls))
+            self.assertIn("Content policy restriction", summary.failures[0][1])
+            self.assertEqual(old_text, txt.read_text(encoding="utf-8"))
+
+    def test_structured_refusals_take_precedence_over_caption_text(self):
+        chat_payloads = (
+            {"choices": [{"message": {"content": None, "refusal": "Policy restriction: explicit content"}}]},
+            {"choices": [{"finish_reason": "content_filter", "message": {"content": "partial caption"}}]},
+            {"choices": [{"message": {"content": [{"type": "text", "text": "partial caption"}, {"type": "refusal", "refusal": "Safety policy"}]}}]},
+        )
+        for payload in chat_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(core.CaptionRefusedError):
+                    core._chat_text(payload)
+        for payload in (
+            {"output": [{"type": "message", "content": [{"type": "output_text", "text": "partial caption"}, {"type": "refusal", "refusal": "Explicit content policy"}]}]},
+            {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "output": []},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(core.CaptionRefusedError):
+                    core._responses_text(payload)
+
+    def test_refusal_is_failed_in_batch_single_video_and_local_paths(self):
+        refusal = "抱歉，我无法为该图片生成标注，因为它涉及敏感内容。"
+        cases = (
+            ("api", "image", True, False),
+            ("api", "image", True, True),
+            ("api", "image", False, False),
+            ("api", "video", True, False),
+            ("huggingface", "image", True, False),
+            ("llamacpp", "image", True, False),
+            ("lmstudio", "image", True, False),
+        )
+        for runtime, mode, write_output, existing in cases:
+            with self.subTest(runtime=runtime, mode=mode, write=write_output, existing=existing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / ("sample.mp4" if mode == "video" else "sample.jpg")
+                if mode == "image":
+                    Image.new("RGB", (24, 24)).save(path)
+                else:
+                    path.write_bytes(b"fake video")
+                if existing:
+                    core.write_caption(path, "original annotation")
+                events = []
+                client_name = {"huggingface": "LocalCaptionClient", "llamacpp": "LlamaCppCaptionClient", "lmstudio": "LmStudioCaptionClient"}.get(runtime, "CaptionClient")
+                with mock.patch.object(core, client_name) as client, mock.patch.object(core, "app_data_dir", return_value=root / "appdata"):
+                    client.return_value.caption_image.return_value = refusal
+                    client.return_value.caption_video.return_value = refusal
+                    summary = core.BatchRunner(lambda kind, payload: events.append((kind, payload))).run(
+                        root, mode, "prompt", "seed-2.1-pro", "test-key",
+                        backend="api" if runtime == "api" else "local",
+                        local_runtime=runtime, only_paths=[path], skip_existing=False,
+                        write_output=write_output, video_preflight=False,
+                        caption_style="phrases", trigger_word="style_trigger",
+                    )
+                self.assertEqual(0, summary.success)
+                self.assertEqual(1, summary.failed)
+                failure = next(payload for kind, payload in events if kind == "status" and payload["status"] == "failed")
+                self.assertIn(refusal, failure["detail"])
+                self.assertIn("模型拒绝反推", failure["detail"])
+                self.assertFalse(any(kind == "status" and payload["status"] == "success" for kind, payload in events))
+                txt = core.caption_path_for(path)
+                self.assertEqual(existing, txt.exists())
+                if existing:
+                    self.assertEqual("original annotation", txt.read_text(encoding="utf-8"))
+                manifest = next((root / "appdata").glob("projects/*/last-failures.json"))
+                self.assertIn(refusal, json.loads(manifest.read_text(encoding="utf-8"))[0]["error"])
+
     def test_public_defaults_contain_no_private_api_or_prompt_data(self):
         self.assertEqual({}, core.DEFAULT_SETTINGS["api_models"])
         self.assertEqual({}, core.DEFAULT_SETTINGS["api_endpoints"])
@@ -48,7 +179,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual({}, core.DEFAULT_SETTINGS["prompt_presets"])
         self.assertFalse(core.DEFAULT_SETTINGS["enable_mtp"])
         self.assertTrue(core.DEFAULT_SETTINGS["remove_thinking_tags"])
-        self.assertEqual("huggingface", core.DEFAULT_SETTINGS["local_runtime"])
+        self.assertEqual("strata", core.DEFAULT_SETTINGS["local_runtime"])
         self.assertEqual(
             "low_vram", core.DEFAULT_SETTINGS["lmstudio_load_profile"]
         )
@@ -214,6 +345,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual("a" * 64, release["windows_asset"]["sha256"])
 
     def test_cloud_update_source_reads_marked_version_from_share_page(self):
+        future = core.APP_VERSION + ".1"
         source = {
             "key": "quark",
             "label": "夸克网盘",
@@ -221,16 +353,17 @@ class CoreTests(unittest.TestCase):
         }
         transport = core.HttpTransport(
             lambda method, url, **kwargs: FakeResponse(
-                text="<title>芊熠智能打标工作台 v3.6.9 Windows-x64</title>",
+                text=f"<title>芊熠智能打标工作台 v{future} Windows-x64</title>",
                 headers={"Content-Type": "text/html"},
             )
         )
         result = core.check_cloud_update_source(source, transport)
-        self.assertEqual("3.6.9", result["version"])
+        self.assertEqual(future, result["version"])
         self.assertTrue(result["is_newer"])
         self.assertEqual("https://pan.quark.cn/s/example", result["url"])
 
     def test_cloud_update_manifest_normalizes_json_and_ignores_unrelated_page_versions(self):
+        future = "v" + core.APP_VERSION + ".1"
         source = {
             "key": "baidu",
             "label": "百度网盘",
@@ -240,16 +373,16 @@ class CoreTests(unittest.TestCase):
         transport = core.HttpTransport(
             lambda method, url, **kwargs: FakeResponse(
                 payload={
-                    "version": "v3.6.9",
+                    "version": future,
                     "notes": "修复网盘更新提示",
                     "download_url": source["url"],
                 },
-                text='{"version":"v3.6.9"}',
+                text=json.dumps({"version": future}),
                 headers={"Content-Type": "application/json"},
             )
         )
         result = core.check_cloud_update_source(source, transport)
-        self.assertEqual("v3.6.9", result["version"])
+        self.assertEqual(future, result["version"])
         self.assertEqual("修复网盘更新提示", result["notes"])
         self.assertTrue(result["is_newer"])
 
@@ -350,15 +483,15 @@ class CoreTests(unittest.TestCase):
         expected = {
             "google": (
                 "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                "gemini-3.7-flash",
+                "gemini-4-neon",
             ),
             "moonshot": (
                 "https://api.moonshot.cn/v1/chat/completions",
-                "kimi-k3",
+                "kimi-k3.1-pro",
             ),
             "qwen": (
                 "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-                "qwen3.8-max",
+                "qwen4-max",
             ),
             "siliconflow": (
                 "https://api.siliconflow.cn/v1/chat/completions",
@@ -372,11 +505,13 @@ class CoreTests(unittest.TestCase):
             self.assertIn(model, provider.model_suggestions)
         self.assertIn("gpt-5.6-sol", core.API_PROVIDERS["openai"].model_suggestions)
         self.assertIn("gpt-5.5", core.API_PROVIDERS["openai"].model_suggestions)
-        self.assertIn("gpt-5.4-nano", core.API_PROVIDERS["openai"].model_suggestions)
+        self.assertIn("gpt-6.3-astra", core.API_PROVIDERS["openai"].model_suggestions)
+        self.assertIn("deepseek", core.API_PROVIDERS)
+        self.assertIn("zhipu", core.API_PROVIDERS)
         self.assertIn("custom", core.API_PROVIDERS)
         self.assertEqual("", core.API_PROVIDERS["custom"].default_model)
-        self.assertIn("minimax-m3", core.MODELS)
-        self.assertEqual(core.CODING_CHAT_URL, core.MODELS["minimax-m3"].chat_url)
+        self.assertNotIn("minimax-m3", core.MODELS)
+        self.assertNotIn("seed-2.0-pro", core.MODELS)
         self.assertNotIn("minimax", core.API_PROVIDERS)
         self.assertNotIn("openrouter", core.API_PROVIDERS)
 
@@ -406,6 +541,74 @@ class CoreTests(unittest.TestCase):
         self.assertEqual("https://example.test/v1/models", calls[0][1])
         self.assertNotIn("Authorization", calls[0][2]["headers"])
 
+    def test_all_builtin_routes_share_their_generation_and_test_root(self):
+        for provider_key in core.API_PROVIDERS:
+            if provider_key == "custom":
+                continue
+            for route in core.provider_routes(provider_key):
+                with self.subTest(provider=provider_key, route=route.key):
+                    self.assertEqual(
+                        route.chat_url.removesuffix("/chat/completions") + "/models",
+                        core.provider_models_url(provider_key, route.chat_url),
+                    )
+                    selected = route.models[0]
+                    client = core.CaptionClient(
+                        core.MODELS[core.DEFAULT_MODEL_KEY], "test-key", core.CancellationToken(),
+                        provider_key=provider_key, api_model=selected, api_endpoint=route.chat_url,
+                    )
+                    self.assertEqual(route.chat_url, client._chat_url())
+                    self.assertEqual(core.resolve_api_model(provider_key, selected, route.key), client.api_model)
+
+    def test_coding_image_request_uses_plan_alias_and_never_retries_paid(self):
+        calls = []
+
+        def sender(method, url, **kwargs):
+            calls.append((url, kwargs["json"]))
+            return FakeResponse(status_code=403, payload={"error": {"message": "plan unavailable"}})
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "image.png"
+            Image.new("RGB", (24, 24), "white").save(image)
+            client = core.CaptionClient(
+                core.MODELS["seed-2.1-pro"], "test-key", core.CancellationToken(), core.HttpTransport(sender),
+                api_endpoint=core.CODING_CHAT_URL,
+            )
+            with self.assertRaises(core.ApiError):
+                client.caption_image(image, "caption")
+        self.assertEqual(1, len(calls))
+        self.assertEqual(core.CODING_CHAT_URL, calls[0][0])
+        self.assertEqual("doubao-seed-2.1-pro", calls[0][1]["model"])
+
+    def test_route_credentials_are_isolated_and_custom_models_are_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = core.SettingsStore(root / "settings.json", root / "legacy.json", MemorySecretStore())
+            for key, value in (("qwen", "standard"), ("qwen__coding", "plan"), ("qwen__international", "intl")):
+                store.set_api_key(value, key)
+            self.assertEqual("standard", store.get_api_key("qwen"))
+            self.assertEqual("plan", store.get_api_key("qwen__coding"))
+            self.assertEqual("intl", store.get_api_key("qwen__international"))
+            settings = store.load()
+            settings["api_models"] = {"siliconflow": "nex-agi/Nex-N2-Pro", "custom": "private-model", "volcengine": "ep-private"}
+            settings["api_endpoints"] = {"volcengine": core.CODING_CHAT_URL}
+            store.save(settings)
+            reloaded = store.load()
+            self.assertEqual(core.API_PROVIDERS["siliconflow"].default_model, reloaded["api_models"]["siliconflow"])
+            self.assertEqual("private-model", reloaded["api_models"]["custom"])
+            self.assertEqual("ep-private", reloaded["api_models"]["volcengine"])
+            self.assertEqual(core.CODING_CHAT_URL, reloaded["api_endpoints"]["volcengine"])
+
+    def test_latest_reasoning_models_receive_compatible_parameters(self):
+        def client(key, model):
+            return core.CaptionClient(core.MODELS[core.DEFAULT_MODEL_KEY], "test-key", core.CancellationToken(), provider_key=key, api_model=model)
+        gpt = client("openai", "gpt-6.2-sol")._sampling_payload()
+        self.assertEqual("low", gpt["reasoning_effort"])
+        self.assertIn("max_completion_tokens", gpt)
+        kimi = client("moonshot", "kimi-k3.1-pro")._sampling_payload()
+        self.assertEqual({"max_completion_tokens", "reasoning_effort"}, set(kimi))
+        self.assertEqual(frozenset({"max_tokens"}), core.supported_api_parameters("moonshot", "kimi-k3.1-pro"))
+        self.assertEqual({"type": "disabled"}, client("deepseek", "deepseek-flash")._sampling_payload()["thinking"])
+
     def test_volcengine_connection_uses_selected_model_route(self):
         calls = []
 
@@ -420,16 +623,20 @@ class CoreTests(unittest.TestCase):
             model_key="seed-2.1-pro",
         )
         self.assertEqual(
-            f"{core.CODING_BASE_URL}/models",
+            f"{core.STANDARD_BASE_URL}/models",
             calls[0][1],
         )
         calls.clear()
-        core.test_provider_connection(
-            "volcengine",
-            "test-key",
-            core.HttpTransport(sender),
-            model_key="seed-2.1-lite",
-        )
+        before_migration = core.date(2026, 10, 8)
+        with mock.patch.object(core, "date") as mocked_date:
+            mocked_date.today.return_value = before_migration
+            core.test_provider_connection(
+                "volcengine",
+                "test-key",
+                core.HttpTransport(sender),
+                model_key="seed-2.1-lite",
+                api_endpoint=core.CODING_CHAT_URL,
+            )
         self.assertEqual(
             f"{core.CODING_BASE_URL}/models",
             calls[0][1],
@@ -488,6 +695,121 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(1, len(created))
             transport.close()
             self.assertTrue(created[0].closed)
+
+    def test_ark_and_loopback_requests_bypass_stale_proxy_environment(self):
+        direct_urls = (
+            core.CODING_CHAT_URL,
+            core.STANDARD_CHAT_URL,
+            core.FILES_URL,
+            core.RESPONSES_URL,
+            f"{core.CODING_BASE_URL}/models",
+            "http://127.0.0.1:1234/v1/chat/completions",
+            "http://localhost:1234/api/v1/models",
+            "http://[::1]:1234/v1/models",
+            "http://127.0.0.1:18088/health",
+        )
+        calls = []
+
+        def send(adapter, request, **kwargs):
+            proxy = core.requests.utils.select_proxy(
+                request.url, kwargs.get("proxies")
+            )
+            calls.append((request.url, proxy))
+            if proxy:
+                raise core.requests.exceptions.ProxyError("local proxy is stopped")
+            response = core.requests.Response()
+            response.status_code = 200
+            response._content = b'{"choices":[{"message":{"content":"caption"}}]}'
+            return response
+
+        stale_proxy = {
+            "HTTP_PROXY": "http://127.0.0.1:7897",
+            "HTTPS_PROXY": "http://127.0.0.1:7897",
+            "ALL_PROXY": "http://127.0.0.1:7897",
+        }
+        with (
+            mock.patch.dict(os.environ, stale_proxy, clear=True),
+            mock.patch.object(core.requests.adapters.HTTPAdapter, "send", send),
+        ):
+            transport = core.HttpTransport()
+            try:
+                client = core.CaptionClient(
+                    core.MODELS["seed-2.1-pro"],
+                    "test-key",
+                    core.CancellationToken(),
+                    transport,
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "image.jpg"
+                    Image.new("RGB", (24, 24)).save(path)
+                    self.assertEqual("caption", client.caption_image(path, "prompt"))
+                for url in direct_urls:
+                    transport.request(
+                        "GET", url, token=core.CancellationToken(), api_key=""
+                    )
+                self.assertTrue(all(proxy is None for _url, proxy in calls))
+                self.assertEqual(len(direct_urls) + 1, len(calls))
+                self.assertEqual(
+                    stale_proxy["HTTPS_PROXY"], os.environ["HTTPS_PROXY"]
+                )
+            finally:
+                transport.close()
+
+    def test_other_hosts_keep_proxy_behavior_and_generation_is_not_retried(self):
+        urls = (
+            core.API_PROVIDERS["openai"].chat_url,
+            "https://custom.example.test/v1/chat/completions",
+            "https://ark.cn-beijing.volces.com.example.test/v1",
+            "https://example.test/ark.cn-beijing.volces.com",
+        )
+        calls = []
+
+        def send(adapter, request, **kwargs):
+            proxy = core.requests.utils.select_proxy(
+                request.url, kwargs.get("proxies")
+            )
+            calls.append((request.url, proxy))
+            raise core.requests.exceptions.ProxyError("local proxy is stopped")
+
+        with (
+            mock.patch.dict(
+                os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7897"}, clear=True
+            ),
+            mock.patch.object(core.requests.adapters.HTTPAdapter, "send", send),
+        ):
+            transport = core.HttpTransport()
+            try:
+                for url in urls:
+                    with self.subTest(url=url), self.assertRaises(core.ApiError):
+                        transport.request(
+                            "POST", url, token=core.CancellationToken(),
+                            api_key="", json={"model": "test-model"},
+                        )
+                self.assertEqual(len(urls), len(calls))
+                self.assertTrue(all(proxy for _url, proxy in calls))
+            finally:
+                transport.close()
+
+    def test_direct_and_proxy_sessions_are_reused_separately_and_closed(self):
+        transport = core.HttpTransport()
+        try:
+            direct = transport._session_for_current_thread(direct=True)
+            proxied = transport._session_for_current_thread()
+            self.assertFalse(direct.trust_env)
+            self.assertTrue(proxied.trust_env)
+            self.assertIsNot(direct, proxied)
+            self.assertIs(direct, transport._session_for_current_thread(direct=True))
+            self.assertIs(proxied, transport._session_for_current_thread())
+            with (
+                mock.patch.object(direct, "close") as close_direct,
+                mock.patch.object(proxied, "close") as close_proxy,
+            ):
+                transport.cancel_all()
+                close_direct.assert_called_once()
+                close_proxy.assert_called_once()
+            self.assertIsNot(direct, transport._session_for_current_thread(direct=True))
+        finally:
+            transport.close()
 
     def test_lmstudio_model_discovery_uses_local_models_endpoint(self):
         calls = []
@@ -877,8 +1199,12 @@ class CoreTests(unittest.TestCase):
             )
             self.assertEqual(0, completed.returncode)
             deadline = time.monotonic() + 8
+            script = updater_dir / "install-qianyi-update.ps1"
             while time.monotonic() < deadline:
-                if core.hashlib.sha256(installed.read_bytes()).hexdigest() == expected:
+                if (
+                    core.hashlib.sha256(installed.read_bytes()).hexdigest() == expected
+                    and not script.exists()
+                ):
                     break
                 time.sleep(0.05)
 
@@ -933,12 +1259,13 @@ class CoreTests(unittest.TestCase):
 
     def test_model_routes_are_split_by_plan(self):
         expected = {
-            "seed-2.0-pro": core.CODING_CHAT_URL,
-            "seed-1.6-vision": core.CODING_CHAT_URL,
-            "seed-2.1-pro": core.CODING_CHAT_URL,
-            "seed-2.1-pro-turbo": core.CODING_CHAT_URL,
-            "seed-2.1-lite": core.CODING_CHAT_URL,
-            "seed-2.0-lite": core.CODING_CHAT_URL,
+            "seed-2.1-pro": core.STANDARD_CHAT_URL,
+            "seed-2.1-pro-turbo": core.STANDARD_CHAT_URL,
+            "seed-2.1-lite": core.STANDARD_CHAT_URL,
+            "seed-2.0-lite": core.STANDARD_CHAT_URL,
+            "seed-evolving": core.STANDARD_CHAT_URL,
+            "glm-5.4": core.STANDARD_CHAT_URL,
+            "kimi-k3.1-pro": core.STANDARD_CHAT_URL,
         }
         with tempfile.TemporaryDirectory() as directory:
             image_path = Path(directory) / "sample.jpg"
@@ -955,8 +1282,7 @@ class CoreTests(unittest.TestCase):
                 )
                 self.assertEqual("caption", client.caption_image(image_path, "prompt"))
                 self.assertEqual(core.MODELS[model_key].chat_url_for(), calls[0][1])
-                if model_key not in {"seed-2.0-pro", "seed-2.1-lite", "seed-2.0-lite"}:
-                    self.assertEqual(expected_url, calls[0][1])
+                self.assertEqual(expected_url, calls[0][1])
                 self.assertEqual(core.MODELS[model_key].model_id, calls[0][2]["json"]["model"])
 
     def test_volcengine_base_urls_build_public_routes(self):
@@ -977,8 +1303,7 @@ class CoreTests(unittest.TestCase):
             core.STANDARD_CHAT_URL,
         )
 
-    def test_coding_plan_transition_and_turbo_model_are_date_aware(self):
-        legacy = core.MODELS["seed-2.0-pro"]
+    def test_coding_plan_uses_aliases_and_excludes_standard_only_models(self):
         turbo = core.MODELS["seed-2.1-pro-turbo"]
         lite_21 = core.MODELS["seed-2.1-lite"]
         lite_20 = core.MODELS["seed-2.0-lite"]
@@ -988,25 +1313,16 @@ class CoreTests(unittest.TestCase):
         self.assertEqual("doubao-seed-2-0-lite-260428", lite_20.model_id)
         self.assertEqual("doubao-seed-2-1-turbo-260628", turbo.model_id)
         self.assertEqual("豆包 Seed 2.1 Turbo", turbo.label)
-        self.assertEqual(core.CODING_CHAT_URL, turbo.chat_url_for(core.date(2026, 8, 8)))
-        self.assertEqual("Coding Plan", turbo.billing_label(core.date(2026, 8, 8)))
-        self.assertEqual(core.CODING_CHAT_URL, legacy.chat_url_for(core.date(2026, 8, 7)))
-        self.assertEqual(
-            "Coding Plan（8月8日下线）",
-            legacy.billing_label(core.date(2026, 8, 7)),
-        )
-        self.assertEqual(core.STANDARD_CHAT_URL, legacy.chat_url_for(core.date(2026, 8, 8)))
-        self.assertEqual("按量计费", legacy.billing_label(core.date(2026, 8, 8)))
+        choices = core.active_model_choices("volcengine", "coding")
+        self.assertNotIn(turbo.label, choices)
+        self.assertNotIn(lite_20.label, choices)
+        self.assertIn(lite_21.label, choices)
+        self.assertEqual("doubao-seed-2.1-pro", core.resolve_api_model("volcengine", "seed-2.1-pro", "coding"))
+        with self.assertRaisesRegex(ValueError, "Coding Plan"):
+            core.resolve_api_model("volcengine", turbo.label, "coding")
+        self.assertEqual("account-model", core.resolve_api_model("volcengine", "account-model", "coding"))
 
-        self.assertEqual(core.CODING_CHAT_URL, core.MODELS["seed-2.1-pro"].chat_url_for(core.date(2026, 10, 9)))
-        self.assertEqual("Coding Plan", core.MODELS["seed-2.1-pro"].billing_label(core.date(2026, 10, 9)))
-        for model in (lite_21, lite_20):
-            self.assertEqual(core.CODING_CHAT_URL, model.chat_url_for(core.date(2026, 10, 8)))
-            self.assertEqual("Coding Plan（10月9日迁移）", model.billing_label(core.date(2026, 10, 8)))
-            self.assertEqual(core.STANDARD_CHAT_URL, model.chat_url_for(core.date(2026, 10, 9)))
-            self.assertEqual("按量计费", model.billing_label(core.date(2026, 10, 9)))
-
-    def test_builtin_route_ignores_stale_saved_endpoint_after_plan_expiry(self):
+    def test_expired_model_never_switches_a_selected_plan_to_paid_api(self):
         model = core.ModelOption(
             "expiring",
             "临时模型",
@@ -1024,7 +1340,7 @@ class CoreTests(unittest.TestCase):
             provider_key=core.DEFAULT_PROVIDER_KEY,
             api_endpoint=core.CODING_CHAT_URL,
         )
-        self.assertEqual(core.STANDARD_CHAT_URL, client._chat_url())
+        self.assertEqual(core.CODING_CHAT_URL, client._chat_url())
 
     def test_small_video_uses_model_route_and_correct_mime(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1040,7 +1356,7 @@ class CoreTests(unittest.TestCase):
                 core.MODELS["seed-2.1-pro"], "key", core.CancellationToken(), core.HttpTransport(sender)
             )
             self.assertEqual("video caption", client.caption_video(video_path, "prompt"))
-            self.assertEqual(core.CODING_CHAT_URL, calls[0][0])
+            self.assertEqual(core.STANDARD_CHAT_URL, calls[0][0])
             data_url = calls[0][1]["json"]["messages"][0]["content"][0]["video_url"]["url"]
             self.assertTrue(data_url.startswith("data:video/quicktime;base64,"))
 
@@ -1745,7 +2061,7 @@ class CoreTests(unittest.TestCase):
 
             persisted = settings_path.read_text(encoding="utf-8")
             self.assertEqual("legacy-secret", secrets.get())
-            self.assertEqual("seed-2.0-pro", settings["model_key"])
+            self.assertEqual(core.DEFAULT_MODEL_KEY, settings["model_key"])
             self.assertEqual(10, settings["concurrency"])
             self.assertNotIn("api_key", persisted)
             self.assertNotIn("chat_url", persisted)

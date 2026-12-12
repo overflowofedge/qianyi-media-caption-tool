@@ -37,10 +37,15 @@ from media_caption_worker import (
     MediaWorkerError,
     media_tool_status,
 )
+from media_caption_strata import (
+    StrataRuntime, STRATA_CONTEXT_DEFAULT, normalize_strata_options,
+    validate_qwen4_files, runtime_layout,
+)
+from media_caption_sampling import validate_sampling_input
 
 
 APP_NAME = "Media Caption Tool"
-APP_VERSION = "3.6.8"
+APP_VERSION = "3.6.9"
 GITHUB_REPOSITORY = "wozhendemeiyou/qianyi-media-caption-tool"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPOSITORY}/releases"
 GITHUB_LATEST_RELEASE_API = (
@@ -64,8 +69,8 @@ CLOUD_UPDATE_SOURCES = (
     },
 )
 # Keep the two public Ark roots separate.  Coding Plan uses a different
-# service prefix from standard online inference; model options below select
-# the appropriate root and can switch to the standard root after a plan ends.
+# service prefix and model aliases from standard online inference.  Routes
+# are selected explicitly; a failed/expired plan never becomes a paid request.
 CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
 STANDARD_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 CODING_CHAT_URL = f"{CODING_BASE_URL}/chat/completions"
@@ -79,6 +84,8 @@ PROVIDER_TEST_URLS = {
     "moonshot": "https://api.moonshot.cn/v1/models",
     "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
     "siliconflow": "https://api.siliconflow.cn/v1/models",
+    "deepseek": "https://api.deepseek.com/v1/models",
+    "zhipu": "https://open.bigmodel.cn/api/paas/v4/models",
 }
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
@@ -136,8 +143,6 @@ LLAMA_CPP_DEFAULT_GPU_LAYERS = 99
 LLAMA_CPP_IMAGE_MAX_DIMENSION = 1280
 LLAMA_CPP_IMAGE_SIZE_LIMIT = 512 * 1024
 HEIF_DECODE_LOCK = threading.Lock()
-SEED_2_0_PLAN_END_DATE = date(2026, 8, 8)
-SEED_2_LITE_PLAN_END_DATE = date(2026, 10, 9)
 
 
 def is_mmproj_model_path(path: str | Path) -> bool:
@@ -174,6 +179,7 @@ class ModelOption:
     plan_end_date: date | None = None
     post_plan_chat_url: str | None = None
     post_plan_billing: str | None = None
+    coding_model_id: str = ""
 
     def chat_url_for(self, today: date | None = None) -> str:
         current = today or date.today()
@@ -211,30 +217,30 @@ class ApiProviderOption:
 
 
 MODELS = {
+    "seed-evolving": ModelOption(
+        "seed-evolving", "豆包 Seed Evolving", "doubao-seed-evolving",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="doubao-seed-evolving",
+    ),
     "seed-2.1-pro": ModelOption(
         "seed-2.1-pro",
         "豆包 Seed 2.1 Pro",
         "doubao-seed-2-1-pro-260915",
-        CODING_CHAT_URL,
-        "Coding Plan",
+        STANDARD_CHAT_URL,
+        "按量计费",
+        coding_model_id="doubao-seed-2.1-pro",
     ),
     "seed-2.1-lite": ModelOption(
         "seed-2.1-lite",
         "豆包 Seed 2.1 Lite",
         "doubao-seed-2-1-lite-260915",
-        CODING_CHAT_URL,
-        "Coding Plan（10月9日迁移）",
-        SEED_2_LITE_PLAN_END_DATE,
         STANDARD_CHAT_URL,
         "按量计费",
+        coding_model_id="doubao-seed-2.1-lite",
     ),
     "seed-2.0-lite": ModelOption(
         "seed-2.0-lite",
         "豆包 Seed 2.0 Lite",
         "doubao-seed-2-0-lite-260428",
-        CODING_CHAT_URL,
-        "Coding Plan（10月9日迁移）",
-        SEED_2_LITE_PLAN_END_DATE,
         STANDARD_CHAT_URL,
         "按量计费",
     ),
@@ -242,32 +248,33 @@ MODELS = {
         "seed-2.1-pro-turbo",
         "豆包 Seed 2.1 Turbo",
         "doubao-seed-2-1-turbo-260628",
-        CODING_CHAT_URL,
-        "Coding Plan",
-    ),
-    "seed-2.0-pro": ModelOption(
-        "seed-2.0-pro",
-        "豆包 Seed 2.0 Pro",
-        "doubao-seed-2-0-pro-260215",
-        CODING_CHAT_URL,
-        "Coding Plan（8月8日下线）",
-        SEED_2_0_PLAN_END_DATE,
         STANDARD_CHAT_URL,
         "按量计费",
     ),
-    "seed-1.6-vision": ModelOption(
-        "seed-1.6-vision",
-        "豆包 Seed 1.6 Vision",
-        "doubao-seed-1-6-251015",
-        CODING_CHAT_URL,
-        "Coding Plan",
+    "seed-2.0-mini": ModelOption(
+        "seed-2.0-mini", "豆包 Seed 2.0 Mini", "doubao-seed-2-0-mini-260428",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="doubao-seed-2.0-mini",
     ),
-    "minimax-m3": ModelOption(
-        "minimax-m3",
-        "MiniMax M3",
-        "MiniMax-M3",
-        CODING_CHAT_URL,
-        "Coding Plan",
+    "glm-5.4": ModelOption(
+        "glm-5.4", "GLM 5.4", "glm-5-4-261123",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="glm-5.4",
+    ),
+    "glm-5.3-flash": ModelOption(
+        "glm-5.3-flash", "GLM 5.3 Flash", "glm-5-3-flash-260828",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="glm-5.3-flash",
+    ),
+    "deepseek-v4.1-flash": ModelOption(
+        "deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "deepseek-v4-1-flash-261017",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="deepseek-v4.1-flash",
+    ),
+    "deepseek-v4.1-flash-economy": ModelOption(
+        "deepseek-v4.1-flash-economy", "DeepSeek V4.1 Flash Economy",
+        "deepseek-v4-1-flash-economy-261017", STANDARD_CHAT_URL, "按量计费",
+        coding_model_id="deepseek-v4.1-flash-economy",
+    ),
+    "kimi-k3.1-pro": ModelOption(
+        "kimi-k3.1-pro", "Kimi K3.1 Pro", "kimi-k3-1-pro-261024",
+        STANDARD_CHAT_URL, "按量计费", coding_model_id="kimi-k3.1-pro",
     ),
 }
 DEFAULT_MODEL_KEY = "seed-2.1-pro"
@@ -291,18 +298,21 @@ API_PROVIDERS = {
         "openai",
         "OpenAI",
         "https://api.openai.com/v1/chat/completions",
-        "gpt-5.6-terra",
+        "gpt-6.2-sol",
         (
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
             "gpt-5.6-luna",
-            "gpt-5.6",
             "gpt-5.5",
             "gpt-5.4",
             "gpt-5.4-mini",
-            "gpt-5.4-nano",
-            "gpt-4.1",
-            "gpt-4.1-mini",
         ),
         "按量计费",
         frozenset({
@@ -315,17 +325,13 @@ API_PROVIDERS = {
         "google",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        "gemini-3.7-flash",
+        "gemini-4-neon",
         (
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
         ),
         "按量计费",
         frozenset({"max_tokens", "temperature", "top_p", "seed"}),
@@ -337,12 +343,11 @@ API_PROVIDERS = {
         "moonshot",
         "月之暗面 Kimi",
         "https://api.moonshot.cn/v1/chat/completions",
-        "kimi-k3",
+        "kimi-k3.1-pro",
         (
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
             "kimi-k3",
-            "kimi-k2.7-code-highspeed",
-            "kimi-k2.7-code",
-            "kimi-k2.6",
         ),
         "按量计费",
         frozenset({
@@ -355,15 +360,15 @@ API_PROVIDERS = {
         "qwen",
         "阿里云百炼 · 千问",
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        "qwen3.8-max",
+        "qwen4-max",
         (
+            "qwen4-max",
             "qwen3.8-max",
             "qwen3.7-plus",
             "qwen3.7-flash",
             "qwen3.6-plus",
             "qwen3.6-flash",
-            "qwen3.5-omni-plus",
-            "qwen3.5-omni-flash",
+            "qwen3.8-omni-flash",
             "qwen3-vl-plus",
             "qwen3-vl-flash",
         ),
@@ -380,17 +385,27 @@ API_PROVIDERS = {
         "https://api.siliconflow.cn/v1/chat/completions",
         "Qwen/Qwen3.6-35B-A3B",
         (
+            "deepseek-ai/DeepSeek-V4.1-Flash",
             "Qwen/Qwen3.6-35B-A3B",
             "Qwen/Qwen3.6-27B",
-            "Qwen/Qwen3.5-397B-A17B",
             "Qwen/Qwen3-VL-32B-Instruct",
             "moonshotai/Kimi-K2.7-Code",
             "Pro/moonshotai/Kimi-K2.6",
-            "nex-agi/Nex-N2-Pro",
         ),
         "按量计费",
         frozenset({"max_tokens", "temperature", "top_p", "top_k", "seed"}),
         endpoint_suggestions=("https://api.siliconflow.cn/v1/chat/completions",),
+    ),
+    "deepseek": ApiProviderOption(
+        "deepseek", "DeepSeek", "https://api.deepseek.com/v1/chat/completions",
+        "deepseek-flash", ("deepseek-flash",), "按量计费",
+        frozenset({"max_tokens", "temperature", "top_p", "frequency_penalty", "presence_penalty"}),
+    ),
+    "zhipu": ApiProviderOption(
+        "zhipu", "智谱 BigModel", "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        "glm-5.4", ("glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-4.6v"),
+        "按量计费", frozenset({"max_tokens", "temperature", "top_p"}),
+        supports_video=True,
     ),
     "custom": ApiProviderOption(
         "custom",
@@ -410,6 +425,129 @@ API_PROVIDERS = {
     ),
 }
 DEFAULT_PROVIDER_KEY = "volcengine"
+
+
+@dataclass(frozen=True)
+class ApiRouteOption:
+    key: str
+    label: str
+    chat_url: str
+    models: tuple[str, ...]
+    note: str = ""
+
+
+PROVIDER_CATALOG_DATE = "2026-12-12"
+API_ROUTES = {
+    "volcengine": (
+        ApiRouteOption("standard", "通用 API（按量计费）", STANDARD_CHAT_URL,
+                       tuple(model.label for model in MODELS.values())),
+        ApiRouteOption("coding", "Coding Plan（订阅套餐）", CODING_CHAT_URL,
+                       tuple(model.label for model in MODELS.values() if model.coding_model_id),
+                       "套餐仅覆盖所列模型；使用范围及额度以官方控制台为准。不会自动切换为按量计费。"),
+    ),
+    "qwen": (
+        ApiRouteOption("standard", "通用 API · 中国内地", API_PROVIDERS["qwen"].chat_url,
+                       API_PROVIDERS["qwen"].model_suggestions),
+        ApiRouteOption("international", "通用 API · 新加坡", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
+                       API_PROVIDERS["qwen"].model_suggestions),
+        ApiRouteOption("coding", "Coding Plan（订阅套餐）", "https://coding.dashscope.aliyuncs.com/v1/chat/completions",
+                       ("qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus", "kimi-k2.5"),
+                       "套餐 Key 与通用 API Key 不互通；适用场景和模型权限以官方控制台为准。"),
+    ),
+    "moonshot": (
+        ApiRouteOption("standard", "通用 API · 中国内地", API_PROVIDERS["moonshot"].chat_url,
+                       API_PROVIDERS["moonshot"].model_suggestions),
+        ApiRouteOption("international", "通用 API · 国际", "https://api.moonshot.ai/v1/chat/completions",
+                       API_PROVIDERS["moonshot"].model_suggestions),
+    ),
+    "siliconflow": (
+        ApiRouteOption("standard", "通用 API · 中国内地", API_PROVIDERS["siliconflow"].chat_url,
+                       API_PROVIDERS["siliconflow"].model_suggestions),
+        ApiRouteOption("international", "通用 API · 国际", "https://api.siliconflow.com/v1/chat/completions",
+                       API_PROVIDERS["siliconflow"].model_suggestions,
+                       "国际站与中国站模型权限可能不同；可手填账户可用的视觉模型 ID。"),
+    ),
+    "zhipu": (
+        ApiRouteOption("standard", "通用 API（按量计费）", API_PROVIDERS["zhipu"].chat_url,
+                       API_PROVIDERS["zhipu"].model_suggestions),
+        ApiRouteOption("coding", "Coding Plan（订阅套餐）", "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+                       ("glm-5.4", "glm-5.3-flash", "glm-5.3-flashx"),
+                       "使用对应套餐 API Key；适用范围与额度以官方控制台为准。"),
+    ),
+}
+
+
+def provider_routes(provider_key: str) -> tuple[ApiRouteOption, ...]:
+    provider = API_PROVIDERS[provider_key]
+    return API_ROUTES.get(provider_key, (
+        ApiRouteOption("standard", "通用 API（按量计费）", provider.chat_url, provider.model_suggestions),
+    ))
+
+
+def provider_route(provider_key: str, route_key: str = "", endpoint: str = "") -> ApiRouteOption:
+    routes = provider_routes(provider_key)
+    if route_key:
+        return next((route for route in routes if route.key == route_key), routes[0])
+    normalized = str(endpoint or "").strip().rstrip("/")
+    return next((route for route in routes if normalized and normalized in {
+        route.chat_url.rstrip("/"), route.chat_url.removesuffix("/chat/completions"),
+    }), routes[0])
+
+
+def resolve_api_model(provider_key: str, value: str, route_key: str = "standard") -> str:
+    if not value.strip():
+        return ""
+    if provider_key != DEFAULT_PROVIDER_KEY:
+        return value.strip()
+    for model in MODELS.values():
+        if value in {model.key, model.label, model.model_id, model.coding_model_id}:
+            if route_key == "coding":
+                if not model.coding_model_id:
+                    raise ValueError(f"{model.label} 不在当前 Coding Plan 清单，请选择通用 API 或填写套餐可用模型 ID")
+                return model.coding_model_id
+            return model.model_id
+    return value.strip()
+
+
+def active_model_choices(provider_key: str, route_key: str = "standard") -> tuple[str, ...]:
+    return provider_route(provider_key, route_key).models
+
+
+# Explicitly retired/invalid built-in suggestions only.  Unknown IDs entered
+# by a user remain intact; model availability can differ between accounts.
+RETIRED_API_MODELS = {
+    "openai": {"gpt-5.6"},
+    "google": {"gemini-3.7-flash", "gemini-3.5-flash", "gemini-2.5-pro", "gemini-2.5-flash"},
+    "moonshot": {"kimi-k2.5", "kimi-latest"},
+    "siliconflow": {"Qwen/Qwen3.5-397B-A17B", "nex-agi/Nex-N2-Pro", "zai-org/GLM-4.6V", "zai-org/GLM-4.5V"},
+}
+
+
+def migrate_api_models(values: dict[str, str]) -> dict[str, str]:
+    return {
+        key: API_PROVIDERS[key].default_model if value in RETIRED_API_MODELS.get(key, ()) else value
+        for key, value in values.items()
+    }
+
+
+def supported_api_parameters(provider_key: str, model_id: str = "") -> frozenset[str]:
+    if provider_key == "moonshot" and model_id.startswith("kimi-k3.1"):
+        return frozenset({"max_tokens"})
+    return API_PROVIDERS[provider_key].supported_parameters
+
+
+def api_credential_key(provider_key: str, route_key: str = "standard") -> str:
+    # Ark uses one API key system; other subscription/region accounts may not.
+    return provider_key if route_key == "standard" or provider_key in {"volcengine", "custom"} else f"{provider_key}__{route_key}"
+
+
+def normalize_credential_key(value: str) -> str:
+    provider_key, _, route_key = value.partition("__")
+    if provider_key not in API_PROVIDERS:
+        return DEFAULT_PROVIDER_KEY
+    if route_key and any(route.key == route_key for route in provider_routes(provider_key)):
+        return api_credential_key(provider_key, route_key)
+    return provider_key
 
 DEFAULT_SAMPLING = {
     "max_tokens": 2000,
@@ -766,7 +904,8 @@ DEFAULT_SETTINGS = {
     "view_mode": "gallery",
     "subject_filter": "",
     "backend": "api",
-    "local_runtime": "huggingface",
+    "local_runtime": "strata",
+    "strata_options": {},
     "local_model_folder": "",
     "lmstudio_base_url": "http://localhost:1234/v1",
     "lmstudio_model": "",
@@ -877,7 +1016,7 @@ def recommended_concurrency(
     if str(backend or "").casefold() != "local":
         return requested_value
     runtime = str(local_runtime or "huggingface").casefold()
-    if runtime in {"lmstudio", "llamacpp"}:
+    if runtime in {"lmstudio", "llamacpp", "strata"}:
         return 1
     try:
         vram_mb = float(available_vram_mb)
@@ -922,6 +1061,7 @@ def normalize_caption_output(
         text,
         flags=re.I,
     )
+    validate_caption_result(text)
     if str(caption_style or "").casefold() != "phrases":
         # Keep paragraph spacing intact; ``\s*`` would consume blank lines
         # because it also includes newlines.
@@ -967,6 +1107,7 @@ def diagnose_runtime_configuration(
     concurrency: Any = 1,
     context_length: Any = LLAMA_CPP_DEFAULT_CONTEXT_LENGTH,
     gpu_layers: Any = LLAMA_CPP_DEFAULT_GPU_LAYERS,
+    strata_options: dict | None = None,
 ) -> dict[str, Any]:
     """Validate the selected runtime without sending a generation request."""
     checks: list[dict[str, Any]] = []
@@ -988,7 +1129,19 @@ def diagnose_runtime_configuration(
         )
     elif normalized_backend == "local":
         runtime = str(local_runtime or "huggingface").casefold()
-        if runtime == "lmstudio":
+        if runtime == "strata":
+            options = normalize_strata_options(strata_options)
+            for key, label, validate in (
+                ("strata_model", "Strata 视觉模型组件", lambda: validate_qwen4_files(options)),
+                ("strata_runtime", "Strata 运行库", lambda: runtime_layout(options["runtime_dir"])),
+            ):
+                try:
+                    validate()
+                except (ValueError, OSError, KeyError) as error:
+                    add(key, label, False, str(error))
+                else:
+                    add(key, label, True, "已找到；实际视觉能力在加载时确认")
+        elif runtime == "lmstudio":
             endpoint = str(lmstudio_base_url or "").strip()
             add("lmstudio_endpoint", "LM Studio 地址", endpoint.startswith(("http://", "https://")), endpoint or "未填写 Base URL")
             add("lmstudio_model", "LM Studio 模型", bool(str(lmstudio_model or "").strip()), str(lmstudio_model or "").strip() or "未选择模型")
@@ -1402,19 +1555,13 @@ def provider_models_url(
     api_endpoint: str = "",
     model_key: str = "",
 ) -> str:
-    if provider_key == DEFAULT_PROVIDER_KEY:
-        # The Volcengine model-list request must use the same service root as
-        # the generation request.  This matters for Coding Plan credentials
-        # and also makes the 2026-10-09 Lite-model migration visible to the
-        # connection check instead of testing a stale standard endpoint.
-        model = MODELS.get(model_key, MODELS[DEFAULT_MODEL_KEY])
-        chat_url = model.chat_url_for()
-        return chat_url.removesuffix("/chat/completions") + "/models"
-    if provider_key in PROVIDER_TEST_URLS:
-        return PROVIDER_TEST_URLS[provider_key]
-    if provider_key != "custom":
+    if provider_key not in API_PROVIDERS:
         raise ValueError("当前平台不支持连接测试")
-    endpoint = str(api_endpoint or "").strip().rstrip("/")
+    endpoint = (
+        str(api_endpoint or "").strip().rstrip("/")
+        if provider_key == "custom"
+        else provider_route(provider_key, endpoint=api_endpoint).chat_url
+    )
     if not endpoint:
         raise ValueError("请先填写自定义 Base URL")
     if not endpoint.casefold().startswith(("http://", "https://")):
@@ -1868,15 +2015,17 @@ def launch_windows_update_installer(script: Path) -> subprocess.Popen:
 
 def model_key_from_legacy(value: str) -> str:
     normalized = (value or "").casefold()
+    if not normalized:
+        return DEFAULT_MODEL_KEY
     for key, model in MODELS.items():
-        if normalized in {key.casefold(), model.label.casefold(), model.model_id.casefold()}:
+        if normalized in {key.casefold(), model.label.casefold(), model.model_id.casefold(), model.coding_model_id.casefold()}:
             return key
     if "2-0-pro" in normalized or "2.0 pro" in normalized:
-        return "seed-2.0-pro"
+        return DEFAULT_MODEL_KEY
     if "2-1-turbo" in normalized or "2.1 pro turbo" in normalized:
         return "seed-2.1-pro-turbo"
     if "1-6" in normalized or "1.6" in normalized:
-        return "seed-1.6-vision"
+        return DEFAULT_MODEL_KEY
     return DEFAULT_MODEL_KEY
 
 
@@ -1895,7 +2044,7 @@ class SettingsStore:
         self._volatile_provider_secrets: dict[str, str] = {}
 
     def _provider_secret_store(self, provider_key: str) -> SecretStore | None:
-        normalized = provider_key if provider_key in API_PROVIDERS else DEFAULT_PROVIDER_KEY
+        normalized = normalize_credential_key(provider_key)
         if normalized == DEFAULT_PROVIDER_KEY:
             return self.secret_store
         if normalized in self.provider_secret_stores:
@@ -1943,6 +2092,14 @@ class SettingsStore:
             for key, model in (api_models.items() if isinstance(api_models, dict) else ())
             if key in API_PROVIDERS and str(model).strip()
         }
+        settings["api_models"] = migrate_api_models(settings["api_models"])
+        saved_volc_model = settings["api_models"].get(DEFAULT_PROVIDER_KEY, "")
+        if saved_volc_model in {
+            "seed-2.0-pro", "豆包 Seed 2.0 Pro", "doubao-seed-2-0-pro-260215",
+            "seed-1.6-vision", "豆包 Seed 1.6 Vision", "doubao-seed-1-6-251015",
+            "minimax-m3", "MiniMax M3", "MiniMax-M3",
+        }:
+            settings["api_models"][DEFAULT_PROVIDER_KEY] = MODELS[DEFAULT_MODEL_KEY].label
         api_endpoints = settings.get("api_endpoints")
         settings["api_endpoints"] = {
             key: str(endpoint).strip()
@@ -1959,9 +2116,10 @@ class SettingsStore:
         settings["backend"] = settings.get("backend") if settings.get("backend") in {"api", "local"} else "api"
         settings["local_runtime"] = (
             settings.get("local_runtime")
-            if settings.get("local_runtime") in {"huggingface", "lmstudio", "llamacpp"}
+            if settings.get("local_runtime") in {"huggingface", "lmstudio", "llamacpp", "strata"}
             else "huggingface"
         )
+        settings["strata_options"] = normalize_strata_options(settings.get("strata_options"))
         lmstudio_base_url = settings.get("lmstudio_base_url")
         settings["lmstudio_base_url"] = (
             lmstudio_base_url.strip()
@@ -2074,9 +2232,10 @@ class SettingsStore:
         )
         cleaned["local_runtime"] = (
             cleaned.get("local_runtime")
-            if cleaned.get("local_runtime") in {"huggingface", "lmstudio", "llamacpp"}
+            if cleaned.get("local_runtime") in {"huggingface", "lmstudio", "llamacpp", "strata"}
             else "huggingface"
         )
+        cleaned["strata_options"] = normalize_strata_options(cleaned.get("strata_options"))
         lmstudio_base_url = cleaned.get("lmstudio_base_url")
         cleaned["lmstudio_base_url"] = (
             lmstudio_base_url.strip()
@@ -2148,7 +2307,7 @@ class SettingsStore:
             self.legacy_path.unlink(missing_ok=True)
 
     def get_api_key(self, provider_key: str = DEFAULT_PROVIDER_KEY) -> str:
-        normalized = provider_key if provider_key in API_PROVIDERS else DEFAULT_PROVIDER_KEY
+        normalized = normalize_credential_key(provider_key)
         store = self._provider_secret_store(normalized)
         if store is not None:
             return store.get()
@@ -2156,9 +2315,7 @@ class SettingsStore:
 
     def set_api_key(self, value: str, provider_key: str = DEFAULT_PROVIDER_KEY) -> None:
         normalized = value.strip()
-        normalized_provider = (
-            provider_key if provider_key in API_PROVIDERS else DEFAULT_PROVIDER_KEY
-        )
+        normalized_provider = normalize_credential_key(provider_key)
         store = self._provider_secret_store(normalized_provider)
         if store is not None:
             store.set(normalized)
@@ -2180,6 +2337,8 @@ def read_usable_caption(media_path: Path) -> str:
     except (OSError, UnicodeError):
         return ""
     if not caption:
+        return ""
+    if caption_refusal_reason(caption):
         return ""
     normalized = caption.casefold()
     if (
@@ -2217,6 +2376,7 @@ def write_caption(media_path: Path, caption: str) -> None:
     cleaned = caption.strip()
     if not cleaned:
         raise ValueError("模型返回了空结果")
+    validate_caption_result(cleaned)
     # Keep the replace atomic (no truncated TXT on interruption) without
     # forcing an expensive disk flush for every image in a large batch.
     atomic_write_text(caption_path_for(media_path), cleaned, durable=False)
@@ -2664,6 +2824,12 @@ class ApiError(RuntimeError):
         super().__init__(" | ".join(parts))
 
 
+class CaptionRefusedError(RuntimeError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"模型拒绝反推：{reason}；未写入或覆盖 TXT")
+
+
 def sanitized_response_text(response: Any, api_key: str, limit: int = 800) -> str:
     try:
         text = response.text or ""
@@ -2699,22 +2865,25 @@ class HttpTransport:
         self._lock = threading.Lock()
         self._thread_local = threading.local()
 
-    def _session_for_current_thread(self) -> requests.Session:
-        """Return one pooled session per worker thread.
+    def _session_for_current_thread(self, *, direct: bool = False) -> requests.Session:
+        """Return a pooled session per worker thread and connection policy.
 
         ``requests.Session`` is not thread-safe, so sharing one session across
         workers would be unsafe.  Creating a session for every image, however,
         defeats HTTP keep-alive and adds a TCP/TLS handshake to every request.
         A thread-local pool gives us both safety and connection reuse.
         """
-        session = getattr(self._thread_local, "session", None)
+        session_key = "direct_session" if direct else "session"
+        session = getattr(self._thread_local, session_key, None)
         if session is not None:
             with self._lock:
                 if session not in self._sessions:
                     session = None
         if session is None:
             session = requests.Session()
-            self._thread_local.session = session
+            if direct:
+                session.trust_env = False
+            setattr(self._thread_local, session_key, session)
             with self._lock:
                 self._sessions.add(session)
         return session
@@ -2736,7 +2905,18 @@ class HttpTransport:
     def _send(self, method: str, url: str, **kwargs):
         if self.sender is not None:
             return self.sender(method, url, **kwargs)
-        return self._session_for_current_thread().request(method, url, **kwargs)
+        endpoint = urlsplit(url)
+        # Ark is directly reachable, while LM Studio/llama.cpp are local.
+        # Neither should depend on a desktop proxy or inherited proxy port.
+        # Keep proxy-aware sessions for other providers and custom hosts;
+        # decide before sending so a generation is never retried or rerouted.
+        direct = endpoint.hostname in {"127.0.0.1", "localhost", "::1"} or (
+            endpoint.scheme == "https"
+            and endpoint.hostname == urlsplit(CODING_BASE_URL).hostname
+        )
+        return self._session_for_current_thread(direct=direct).request(
+            method, url, **kwargs
+        )
 
     def request(
         self,
@@ -2795,25 +2975,50 @@ def _response_json(response: Any, api_key: str) -> dict[str, Any]:
 
 def _chat_text(payload: dict[str, Any]) -> str:
     try:
-        content = payload["choices"][0]["message"]["content"]
+        choice = payload["choices"][0]
+        message = choice["message"]
+        refusal = message.get("refusal")
+        if refusal:
+            raise CaptionRefusedError(str(refusal))
+        if str(choice.get("finish_reason") or "").casefold() in {"content_filter", "safety", "refusal"}:
+            raise CaptionRefusedError(
+                f"服务端内容审查拦截（finish_reason={choice['finish_reason']}）"
+            )
+        content = message["content"]
     except (KeyError, IndexError, TypeError) as error:
         raise ApiError("接口响应缺少 choices.message.content", body=json.dumps(payload, ensure_ascii=False)[:600]) from error
     if content is None:
         return ""
     if isinstance(content, str):
+        validate_caption_result(content)
         return content.strip()
     if isinstance(content, list):
-        return "\n".join(
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "refusal":
+                raise CaptionRefusedError(str(item.get("refusal") or "服务端返回 refusal，未提供具体原因"))
+        text = "\n".join(
             str(item.get("text", ""))
             for item in content
             if isinstance(item, dict)
             and str(item.get("type", "text")).casefold()
             not in {"reasoning", "analysis", "thinking"}
         ).strip()
+        validate_caption_result(text)
+        return text
     return str(content).strip()
 
 
 def _responses_text(payload: dict[str, Any]) -> str:
+    details = payload.get("incomplete_details") or {}
+    if isinstance(details, dict) and details.get("reason") == "content_filter":
+        raise CaptionRefusedError("服务端内容审查拦截（incomplete_details.reason=content_filter）")
+    # Inspect all message blocks before accepting any partial text.
+    for item in payload.get("output", []):
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for content in item.get("content", []):
+            if isinstance(content, dict) and content.get("type") == "refusal":
+                raise CaptionRefusedError(str(content.get("refusal") or "服务端返回 refusal，未提供具体原因"))
     for item in payload.get("output", []):
         if not isinstance(item, dict) or item.get("type") != "message":
             continue
@@ -2821,6 +3026,7 @@ def _responses_text(payload: dict[str, Any]) -> str:
             if isinstance(content, dict) and content.get("type") in {"output_text", "text"}:
                 text = str(content.get("text", "")).strip()
                 if text:
+                    validate_caption_result(text)
                     return text
     if "choices" in payload:
         return _chat_text(payload)
@@ -2872,6 +3078,47 @@ def strip_thinking_sections(value: Any) -> str:
     return text.strip()
 
 
+_CAPTION_REFUSAL_PATTERN = re.compile(
+    # Match a direct refusal at the start of the final answer.  Content labels
+    # such as NSFW and quoted text within a scene are not refusal signals.
+    r"^(?:[\s`*#]+)?(?:"
+    r"(?:(?:很|非常)?(?:抱歉|对不起|不好意思)[，,。！!：:\s]*)?"
+    r"(?:(?:由于|出于|根据|基于)[^。！？\n]{0,100}[，,：:]\s*)?"
+    r"(?:(?:我(?:们)?|本(?:模型|助手|系统))\s*"
+    r"(?:无法|不能|不便|不被允许|不支持|拒绝)"
+    r"[^。！？\n]{0,100}(?:描述|标注|反推|生成|提供|协助|帮助|处理|分析|识别)"
+    r"|(?:无法|不能|不便|不支持|拒绝)\s*"
+    r"(?:为[^，,。！？\n]{0,80})?(?:描述|标注|反推|生成|提供|协助|帮助|处理|分析))"
+    r"|(?:(?:i(?:['’]m| am)\s+)?sorry[,!.\s]*(?:but\s+)?)?"
+    r"(?:as an? (?:ai|language model)[^.!?\n]{0,80},\s*)?"
+    r"(?:(?:i|we)\s+(?:(?:can(?:not|['’]t)|will not|won['’]t)\s+"
+    r"(?:help|assist|provide|describe|generate|process|analy[sz]e|fulfil{1,2}|comply)"
+    r"|(?:am|are)['’]?\s*(?:unable|not able|not allowed)\s+to\s+"
+    r"(?:help|assist|provide|describe|generate|process|analy[sz]e|comply))"
+    r"|i['’]m\s+(?:unable|not able|not allowed)\s+to\s+"
+    r"(?:help|assist|provide|describe|generate|process|analy[sz]e|comply))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def caption_refusal_reason(value: Any) -> str:
+    text = strip_thinking_sections(value).strip()
+    text = re.sub(r"^```(?:text|caption)?\s*", "", text, flags=re.I)
+    text = re.sub(r"^(?:答案|输出|标注结果|caption|result)\s*[:：]\s*", "", text, flags=re.I)
+    if text.startswith("模型拒绝反推："):
+        return text[len("模型拒绝反推："):][:1200]
+    if _CAPTION_REFUSAL_PATTERN.match(text):
+        return text[:1200]
+    return ""
+
+
+def validate_caption_result(value: Any) -> None:
+    reason = caption_refusal_reason(value)
+    if reason:
+        raise CaptionRefusedError(reason)
+
+
 def custom_chat_url(value: str) -> str:
     endpoint = value.strip().rstrip("/")
     if not endpoint:
@@ -2901,12 +3148,14 @@ class CaptionClient:
         self.provider = API_PROVIDERS.get(
             provider_key, API_PROVIDERS[DEFAULT_PROVIDER_KEY]
         )
-        self.api_model = api_model.strip() or (
+        self.api_endpoint = api_endpoint.strip()
+        self.api_route = provider_route(self.provider.key, endpoint=self.api_endpoint)
+        selected_model = api_model.strip() or (
             model.model_id
             if self.provider.key == DEFAULT_PROVIDER_KEY
             else self.provider.default_model
         )
-        self.api_endpoint = api_endpoint.strip()
+        self.api_model = resolve_api_model(self.provider.key, selected_model, self.api_route.key)
         self.sampling = normalize_sampling(sampling)
         self.remove_thinking_tags = bool(remove_thinking_tags)
 
@@ -2946,19 +3195,12 @@ class CaptionClient:
             return send_once()
 
     def _chat_url(self) -> str:
-        # Built-in Volcengine routes are date-aware.  Ignore a stale endpoint
-        # captured by an open GUI session so a plan migration takes effect on
-        # the very next request without requiring the user to reselect a model.
-        if self.provider.key == DEFAULT_PROVIDER_KEY:
-            return self.model.chat_url_for()
-        if self.api_endpoint:
-            return custom_chat_url(self.api_endpoint)
         if self.provider.allows_custom_endpoint:
             endpoint = custom_chat_url(self.api_endpoint)
             if not endpoint:
                 raise ValueError("请填写自定义 Chat Completions 地址")
             return endpoint
-        return self.provider.chat_url
+        return self.api_route.chat_url
 
     def _sampling_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -2972,13 +3214,26 @@ class CaptionClient:
             target_key = (
                 "max_completion_tokens"
                 if self.provider.key == "openai"
-                and self.api_model.startswith("gpt-5")
+                and self.api_model.startswith(("gpt-5", "gpt-6"))
                 and key == "max_tokens"
                 else key
             )
             payload[target_key] = value
         if self.provider.key == "openai" and self.api_model.startswith("gpt-5"):
             payload["reasoning_effort"] = "none"
+        if self.provider.key == "openai" and self.api_model.startswith("gpt-6"):
+            # GPT-6 reasoning models reject effort=none.  Never reuse the
+            # GPT-5 shortcut for a newly selected model.
+            payload["reasoning_effort"] = "low"
+        if self.provider.key == "moonshot" and self.api_model.startswith("kimi-k3.1"):
+            # K3.1 fixes the sampling distribution; sending editable values
+            # here would misleadingly suggest that the server uses them.
+            payload = {"max_completion_tokens": self.sampling["max_tokens"], "reasoning_effort": "low"}
+        if self.provider.key == "deepseek":
+            payload["thinking"] = {"type": "disabled" if self.remove_thinking_tags else "enabled"}
+        if self.provider.key == "zhipu" and self.api_model == "glm-5.4":
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "low"
         if self.remove_thinking_tags and self.provider.key == "qwen":
             payload["enable_thinking"] = False
         return payload
@@ -3030,6 +3285,8 @@ class CaptionClient:
             return self._caption_small_video(path, prompt)
         if self.provider.key != DEFAULT_PROVIDER_KEY:
             raise ValueError("当前平台仅支持 20 MB 以内的视频直传；大视频请切换火山引擎")
+        if self.api_route.key == "coding":
+            raise ValueError("Coding Plan 当前仅支持 20 MB 以内的视频直传；大视频请先手工截取片段，或自行选择通用 API")
         return self._caption_uploaded_video(path, prompt)
 
     def _caption_small_video(self, path: Path, prompt: str) -> str:
@@ -3473,11 +3730,14 @@ class LlamaCppCaptionClient(CaptionClient):
                     f"llama.cpp 启动失败，退出码 {process.returncode}"
                 )
             try:
-                response = requests.get(health_url, timeout=(1.0, 2.0))
+                response = self.transport.request(
+                    "GET", health_url, token=self.token, api_key="",
+                    attempts=1, timeout=(1.0, 2.0),
+                )
                 if response.status_code == 200:
                     return
                 last_error = f"HTTP {response.status_code}"
-            except requests.RequestException as error:
+            except (ApiError, requests.RequestException) as error:
                 last_error = str(error)
             self.token.wait(0.25)
         detail = self._read_server_log_tail()
@@ -3645,6 +3905,72 @@ class LlamaCppCaptionClient(CaptionClient):
                 handle.close()
             except OSError:
                 pass
+
+
+class StrataCaptionClient(CaptionClient):
+    """Qwen4 vision through a server tree owned by this application."""
+
+    def __init__(self, options, token, transport=None, *, sampling=None,
+                 remove_thinking_tags=True, runtime=None, progress=lambda _s: None):
+        self.runtime = runtime or StrataRuntime()
+        self._owns_runtime = runtime is None
+        self._request_lock = self.runtime.request_lock
+        validate_sampling_input({**DEFAULT_SAMPLING, **(sampling or {})}, strata=True)
+        effort = options.get("reasoning_effort", "off" if remove_thinking_tags else "low")
+        if effort not in {"off", "low", "high", "xhigh"}:
+            raise ValueError("Strata 思考强度必须为 off / low / high / xhigh")
+        self.reasoning_effort = effort
+        window = options.get("penalty_last_n", 64)
+        try:
+            valid_window = 1 <= int(window) <= 8192 and float(window).is_integer()
+        except (ValueError, TypeError, OverflowError):
+            valid_window = False
+        if not valid_window:
+            raise ValueError("Strata 惩罚窗口需要设置为 1–8192 的整数")
+        self.penalty_last_n = int(window)
+        super().__init__(MODELS[DEFAULT_MODEL_KEY], "", token, transport,
+                         provider_key="custom", api_model="qwen4", sampling=sampling,
+                         remove_thinking_tags=remove_thinking_tags)
+        # The standalone Strata engine caps Top K at 64 and treats seed=0 as
+        # unspecified. Reject unrepresentable choices instead of hiding them.
+        if not 1 <= self.sampling["top_k"] <= 64:
+            raise ValueError("Strata Qwen4 的 Top K 需要设置为 1–64；请在采样参数中调整")
+        if self.sampling["seed"] == 0:
+            raise ValueError("Strata Qwen4 的固定 Seed 必须大于 0；留空表示随机")
+        self.api_endpoint = self.runtime.start(options, token, progress)
+        self.api_model = self.runtime.model_id
+
+    def _sampling_payload(self):
+        payload = dict(self.sampling)
+        payload["repetition_penalty"] = payload.pop("repeat_penalty")
+        if payload["seed"] is None:
+            payload.pop("seed")
+        payload["reasoning_effort"] = self.reasoning_effort
+        payload["penalty_last_n"] = self.penalty_last_n
+        return payload
+
+    def caption_image(self, path, prompt):
+        prepared = prepare_image(path, size_limit=1024 * 1024, max_dimension=1280)
+        encoded = base64.b64encode(prepared.data).decode("ascii")
+        payload = {"model": self.api_model, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:{prepared.mime_type};base64,{encoded}"}},
+            {"type": "text", "text": prompt},
+        ]}], **self._sampling_payload()}
+        response = self._billable_post(self._chat_url(), payload, timeout=(10, 600))
+        text = self._clean_text(_chat_text(response))
+        choice = (response.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError("Strata 输出达到长度上限，未写入 TXT。请增加输出上限或关闭思考后重试")
+        if not text:
+            raise ApiError("Strata 未生成最终标注，可能只有思考内容；未写入 TXT")
+        return text
+
+    def caption_video(self, path, prompt):
+        raise ValueError("Strata Qwen4 当前接入图片视觉；视频请先在单次反推截取画面")
+
+    def close(self):
+        if self._owns_runtime:
+            self.runtime.close()
 
 
 class LocalCaptionClient:
@@ -4407,6 +4733,7 @@ class BatchRunner:
         self._media_worker: MediaWorkerController | None = None
         self._media_worker_lock = threading.Lock()
         self._running = threading.Event()
+        self._strata_runtime = None
 
     @property
     def running(self) -> bool:
@@ -4427,6 +4754,8 @@ class BatchRunner:
     def cancel(self) -> None:
         self.token.cancel()
         self.transport.cancel_all()
+        if self._strata_runtime is not None:
+            self._strata_runtime.close()
         with self._media_worker_lock:
             worker = self._media_worker
         if worker is not None:
@@ -4469,6 +4798,8 @@ class BatchRunner:
         enable_mtp: bool = False,
         remove_thinking_tags: bool = True,
         write_output: bool = True,
+        strata_options: dict | None = None,
+        strata_runtime: Any | None = None,
     ) -> BatchSummary:
         self._running.set()
         model = MODELS.get(model_key, MODELS[DEFAULT_MODEL_KEY])
@@ -4484,11 +4815,11 @@ class BatchRunner:
         )
         local_runtime = (
             local_runtime
-            if local_runtime in {"huggingface", "lmstudio", "llamacpp"}
+            if local_runtime in {"huggingface", "lmstudio", "llamacpp", "strata"}
             else "huggingface"
         )
         effective_mtp = bool(
-            enable_mtp and backend == "local" and local_runtime == "huggingface"
+            enable_mtp and backend == "local" and local_runtime in {"huggingface", "strata"}
         )
         journal = ProjectJournal(folder)
         journal.start({
@@ -4500,10 +4831,12 @@ class BatchRunner:
                 if backend == "api"
                 else (
                     "lmstudio" if local_runtime == "lmstudio"
-                    else ("llamacpp" if local_runtime == "llamacpp" else "local")
+                    else (local_runtime if local_runtime in {"llamacpp", "strata"} else "local")
                 )
             ),
             "model": (
+                Path((strata_options or {}).get("model_path") or "").name
+                if backend == "local" and local_runtime == "strata" else
                 (
                     str(lmstudio_model).strip()
                     if local_runtime == "lmstudio"
@@ -4539,6 +4872,10 @@ class BatchRunner:
             "video_preflight": bool(video_preflight),
             "enable_mtp": effective_mtp,
             "remove_thinking_tags": remove_thinking_tags,
+            "strata_sampling": {
+                "reasoning_effort": (strata_options or {}).get("reasoning_effort", "off" if remove_thinking_tags else "low"),
+                "penalty_last_n": (strata_options or {}).get("penalty_last_n", 64),
+            } if backend == "local" and local_runtime == "strata" else None,
             "write_output": bool(write_output),
         })
         summary = BatchSummary()
@@ -4626,7 +4963,15 @@ class BatchRunner:
                 "last_completed": -1,
             }
             if backend == "local":
-                if local_runtime == "lmstudio":
+                if local_runtime == "strata":
+                    client = StrataCaptionClient(
+                        {**(strata_options or {}), "enable_mtp": effective_mtp}, self.token, self.transport,
+                        sampling=sampling, remove_thinking_tags=remove_thinking_tags,
+                        runtime=strata_runtime,
+                        progress=lambda detail: self._emit("engine", status="loading", detail=detail),
+                    )
+                    self._strata_runtime = client.runtime
+                elif local_runtime == "lmstudio":
                     client = LmStudioCaptionClient(
                         lmstudio_base_url,
                         lmstudio_model,

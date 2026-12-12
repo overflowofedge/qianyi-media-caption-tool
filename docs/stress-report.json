@@ -10,10 +10,10 @@
   },
   "environment": {
     "cpu_count": 32,
-    "platform": "Windows-11-10.0.26200-SP0",
+    "platform": "Windows-11-10.0.26300-SP0",
     "python": "3.12.13"
   },
-  "generated_at": "2026-08-10T21:24:50+0800",
+  "generated_at": "2026-12-12T16:47:52+0800",
   "offline": true,
   "passed": true,
   "performance_limits": {
@@ -25,7 +25,7 @@
     "suite_seconds": 300,
     "worst_case_similarity_group": 60
   },
-  "product": "MediaCaptionTool 3.4",
+  "product": "MediaCaptionTool 3.6.9",
   "profile": "standard",
   "results": [
     {
@@ -39,11 +39,11 @@
       "orphan_captions": 100,
       "passed": true,
       "peak_rss_limit_mb": 512,
-      "peak_rss_mb": 59.39,
+      "peak_rss_mb": 68.33,
       "performance_violations": [],
-      "rss_delta_mb": 15.0,
-      "seconds": 7.452,
-      "setup_seconds": 6.266,
+      "rss_delta_mb": 21.23,
+      "seconds": 14.547,
+      "setup_seconds": 7.785,
       "unreadable": 50
     },
     {
@@ -52,7 +52,7 @@
       "error": "",
       "events": {
         "done": 1,
-        "progress": 2000,
+        "progress": 200,
         "scan": 1,
         "status": 4000
       },
@@ -62,30 +62,30 @@
       "passed": true,
       "peak_active_requests": 10,
       "peak_rss_limit_mb": 512,
-      "peak_rss_mb": 54.35,
+      "peak_rss_mb": 62.29,
       "performance_violations": [],
       "requests": 2000,
-      "rss_delta_mb": 0.94,
-      "seconds": 5.492,
-      "setup_seconds": 1.076,
+      "rss_delta_mb": 2.07,
+      "seconds": 3.232,
+      "setup_seconds": 1.583,
       "success": 1883
     },
     {
-      "cancel_latency_seconds": 0.459,
-      "cancelled": 1968,
+      "cancel_latency_seconds": 0.185,
+      "cancelled": 1966,
       "duration_limit_seconds": 10,
       "error": "",
       "items": 2000,
       "name": "cancellation_under_load",
       "passed": true,
       "peak_rss_limit_mb": 512,
-      "peak_rss_mb": 54.38,
+      "peak_rss_mb": 63.53,
       "performance_violations": [],
       "requests_before_stop": 40,
-      "rss_delta_mb": -0.03,
-      "seconds": 0.608,
-      "setup_seconds": 1.091,
-      "success_before_stop": 32
+      "rss_delta_mb": 2.38,
+      "seconds": 0.493,
+      "setup_seconds": 1.907,
+      "success_before_stop": 34
     },
     {
       "csv_bytes": 688906,
@@ -96,11 +96,11 @@
       "name": "bulk_export",
       "passed": true,
       "peak_rss_limit_mb": 512,
-      "peak_rss_mb": 79.62,
+      "peak_rss_mb": 79.15,
       "performance_violations": [],
-      "rss_delta_mb": 17.55,
-      "seconds": 20.376,
-      "setup_seconds": 8.346
+      "rss_delta_mb": 9.81,
+      "seconds": 12.333,
+      "setup_seconds": 14.012
     },
     {
       "duration_limit_seconds": 60,
@@ -111,13 +111,13 @@
       "name": "worst_case_similarity_group",
       "passed": true,
       "peak_rss_limit_mb": 512,
-      "peak_rss_mb": 72.27,
+      "peak_rss_mb": 72.29,
       "performance_violations": [],
-      "rss_delta_mb": 0.64,
-      "seconds": 1.225,
-      "setup_seconds": 0.816
+      "rss_delta_mb": 0.72,
+      "seconds": 1.799,
+      "setup_seconds": 1.321
     }
   ],
   "suite_performance_violation": "",
-  "total_seconds": 57.299
+  "total_seconds": 66.936
 }

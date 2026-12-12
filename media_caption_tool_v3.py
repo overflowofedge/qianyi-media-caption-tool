@@ -28,11 +28,18 @@ except ImportError:  # Upload buttons remain available without the optional runt
 
 from media_caption_core import (
     API_PROVIDERS,
+    api_credential_key,
+    active_model_choices,
+    provider_route,
+    provider_routes,
+    resolve_api_model,
+    supported_api_parameters,
     APP_VERSION,
     AUDIO_EXTENSIONS,
     BatchRunner,
     BatchSummary,
     CancelledError,
+    CaptionRefusedError,
     CancellationToken,
     DEFAULT_MODEL_KEY,
     DEFAULT_PROVIDER_KEY,
@@ -81,12 +88,23 @@ from media_caption_core import (
     scan_media,
     test_provider_connection,
     unload_lmstudio_model,
+    validate_caption_result,
     write_caption,
 )
 from media_caption_worker import (
     MediaWorkerController,
     MediaWorkerError,
     run_worker_cli,
+)
+from media_caption_strata import (
+    StrataRuntime, STRATA_CONTEXT_DEFAULT, discover_qwen4_files,
+    install_latest_runtime, runtime_layout, validate_qwen4_files,
+    normalize_strata_options,
+    STRATA_MODEL_HF, STRATA_MODEL_MS, STRATA_MODEL_TIERS, STRATA_MODEL_PLACEMENT,
+)
+from media_caption_sampling import (
+    SAMPLING_FIELDS, SAMPLING_SECTIONS, STRATA_PRESETS, STRATA_EFFORTS,
+    STRATA_EFFORT_LABELS, SEED_HINT, validate_sampling_input, API_CAPTION_START,
 )
 
 
@@ -120,9 +138,9 @@ WORKSPACE_LEFT_WIDTH = 420
 WORKSPACE_CENTER_WIDTH = 600
 WORKSPACE_RIGHT_WIDTH = 420
 RELEASE_NOTES = (
+    "接入 Strata Qwen4 本地视觉内核，可自动匹配视觉塔、PLE、MTP 与分词器，支持模型加载/卸载及图片打标",
     "工作区重构为大尺寸三列布局，统一可读字体层级并完善滚动与控件显示",
-    "新增 llama.cpp 原生 GGUF 本地运行方式，自动管理 llama-server、主模型与 mmproj 生命周期",
-    "新增 LM Studio 本地服务模式，支持模型读取、加载/卸载以及本地视觉反推",
+    "本地入口统一为 Strata，增加官方三档模型下载与放置说明，并按本地/API能力整理采样设置",
     "本地反推统一传递采样、MTP 与思考标签设置，并完善显存/并发提示与失败诊断",
     "新增独立单次反推模块，支持图片、音频和视频片段编辑后反推",
     "扩充主流 API 供应商与模型，新增自定义 OpenAI 兼容接口配置",
@@ -172,10 +190,12 @@ FOCUS_OPTIONS = {
 }
 FOCUS_LABELS = {value: label for label, value in FOCUS_OPTIONS.items()}
 LOCAL_RUNTIME_OPTIONS = {
+    "Strata · Qwen4 视觉": "strata",
     "Hugging Face 本地目录": "huggingface",
     "LM Studio 本地服务": "lmstudio",
     "llama.cpp 原生 GGUF": "llamacpp",
 }
+LOCAL_RUNTIME_CHOICES = [LOCAL_RUNTIME_LABEL for LOCAL_RUNTIME_LABEL, key in LOCAL_RUNTIME_OPTIONS.items() if key == "strata"]
 LOCAL_RUNTIME_LABELS = {
     value: label for label, value in LOCAL_RUNTIME_OPTIONS.items()
 }
@@ -197,6 +217,8 @@ PUBLIC_PROVIDER_KEYS = (
     "moonshot",
     "qwen",
     "siliconflow",
+    "deepseek",
+    "zhipu",
     "custom",
 )
 PUBLIC_PROVIDER_LABELS = {
@@ -215,25 +237,19 @@ API_KEY_PORTALS = {
         "SiliconFlow 控制台",
         "https://cloud.siliconflow.cn/account/ak",
     ),
+    "deepseek": ("DeepSeek 开放平台", "https://platform.deepseek.com/api_keys"),
+    "zhipu": ("智谱开放平台", "https://bigmodel.cn/usercenter/proj-mgmt/apikeys"),
     "custom": ("自定义接口", ""),
 }
 LOCAL_RUNTIME_PORTALS = {
-    "lmstudio": {
-        "title": "LM Studio",
-        "url": "https://lmstudio.ai/download",
-        "button": "打开 LM Studio 下载页",
+    "strata": {
+        "title": "Strata · Qwen4 视觉",
+        "url": "https://github.com/Niko1221/Strata/releases/latest",
+        "button": "打开 Strata 官方发布页",
         "description": (
-            "适合不想手动管理命令行的本地视觉模型用户。LM Studio 提供桌面界面、"
-            "模型加载、显存/CPU 参数和 OpenAI 兼容本地服务；启动服务后即可在本软件中选择 LM Studio。"
-        ),
-    },
-    "llamacpp": {
-        "title": "llama.cpp",
-        "url": "https://github.com/ggml-org/llama.cpp/releases",
-        "button": "打开 llama.cpp 下载页",
-        "description": (
-            "适合直接运行 GGUF 单体视觉模型。llama.cpp 负责本地推理，本软件会管理 llama-server、"
-            "主 GGUF 与 mmproj 文件，并支持图片反推时传入采样参数。"
+            "在平台设置中选择 Strata，点击准备 / 更新内核，即可安装独立运行库。"
+            "选择 Qwen4 .strata 主模型后会匹配视觉塔、PLE 和导出的分词器；"
+            "本次支持 Windows NVIDIA 图片视觉，8 GB 显卡建议上下文 8192、并发 1。"
         ),
     },
 }
@@ -256,43 +272,11 @@ SAMPLING_PRESETS = {
 # labels, ranges and hover explanations cannot drift apart or be truncated in
 # one of the two views.
 SAMPLING_FIELD_META = {
-    "max_tokens": {
-        "label": "Max Tokens",
-        "hint": "单次最多生成多少个 token。视觉打标建议 800–1600；过大只会增加耗时和显存。",
-    },
-    "temperature": {
-        "label": "Temperature",
-        "hint": "随机性强度。越低越稳定、标签更一致；视觉打标建议 0.10–0.45，通常不建议超过 0.80。",
-    },
-    "top_p": {
-        "label": "Top P",
-        "hint": "从累计概率范围内选词。越低越保守；视觉打标建议 0.80–0.95，常用 0.90。",
-    },
-    "top_k": {
-        "label": "Top K",
-        "hint": "每一步最多保留多少个候选 token。0 表示关闭；视觉打标建议 20–80，想保持自然可设为 0。",
-    },
-    "min_p": {
-        "label": "Min P",
-        "hint": "过滤明显低概率候选，能减少杂词和异常标签。0 表示关闭；建议 0.02–0.08。",
-    },
-    "repeat_penalty": {
-        "label": "重复惩罚",
-        "hint": "抑制重复词、循环标签和无意义复读。1.0 表示关闭；视觉打标建议 1.03–1.10。",
-    },
-    "frequency_penalty": {
-        "label": "频率惩罚",
-        "hint": "按已出现次数降低重复 token 的概率，主要用于 API 兼容接口。建议 0.0–0.30。",
-    },
-    "presence_penalty": {
-        "label": "存在惩罚",
-        "hint": "只要 token 出现过就降低再次出现的概率，主要用于 API 兼容接口。建议 0.0–0.20。",
-    },
-    "seed": {
-        "label": "Seed",
-        "hint": "随机种子。填写数字可复现相近结果；留空或点击骰子使用随机种子。",
-    },
+    key: {"label": info[1] if key in {"max_tokens", "temperature", "top_p", "top_k", "min_p"} else info[0],
+          "title": info[0], "english": info[1], "hint": info[6]}
+    for key, info in SAMPLING_FIELDS.items()
 }
+SAMPLING_FIELD_META["seed"] = {"label": "Seed", "hint": SEED_HINT}
 
 THEMES = {
     # Bauhaus-inspired system: a neutral architectural ground, graphite text,
@@ -551,38 +535,6 @@ def _windows_root_hwnd(root: tk.Tk) -> int:
         return hwnd or int(root.winfo_id())
     except (AttributeError, OSError, TypeError, ValueError, tk.TclError):
         return 0
-
-
-def restore_windows_window(root: tk.Tk) -> bool:
-    """Restore and foreground the Tk window through the native Win32 API.
-
-    Tk can report a stale ``iconic`` state for one or more event-loop turns
-    after a taskbar restore.  Calling ``ShowWindow(SW_RESTORE)`` against the
-    real HWND makes the operation deterministic instead of depending solely on
-    ``<Map>`` ordering.
-    """
-    if sys.platform != "win32":
-        return False
-    hwnd = _windows_root_hwnd(root)
-    if not hwnd:
-        return False
-    try:
-        user32 = ctypes.windll.user32
-        show_window = user32.ShowWindow
-        show_window.argtypes = [wintypes.HWND, ctypes.c_int]
-        show_window.restype = wintypes.BOOL
-        show_window(wintypes.HWND(hwnd), 9)  # SW_RESTORE
-        bring_to_top = user32.BringWindowToTop
-        bring_to_top.argtypes = [wintypes.HWND]
-        bring_to_top.restype = wintypes.BOOL
-        bring_to_top(wintypes.HWND(hwnd))
-        set_foreground = user32.SetForegroundWindow
-        set_foreground.argtypes = [wintypes.HWND]
-        set_foreground.restype = wintypes.BOOL
-        set_foreground(wintypes.HWND(hwnd))
-        return True
-    except (AttributeError, OSError, TypeError, ValueError):
-        return False
 
 
 def apply_windows_window_icons(root: tk.Tk, hwnd: int | None = None) -> None:
@@ -1096,7 +1048,10 @@ class MediaGallery(ttk.Frame):
         ttk.Label(pager, textvariable=self.total_text, style="Muted.TLabel").pack(side=tk.LEFT)
         ttk.Button(pager, text="上一页", command=self.previous_page).pack(side=tk.RIGHT)
         ttk.Button(pager, text="下一页", command=self.next_page).pack(side=tk.RIGHT, padx=(0, 6))
-        ttk.Label(pager, textvariable=self.page_text, width=10, anchor=tk.CENTER).pack(side=tk.RIGHT, padx=8)
+        self.page_label = ttk.Label(
+            pager, textvariable=self.page_text, width=6, anchor=tk.CENTER
+        )
+        self.page_label.pack(side=tk.RIGHT, padx=4)
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
@@ -1424,6 +1379,12 @@ class CaptionApp:
         self._preview_source_key: tuple[str, int, int] | None = None
         self._preview_render_key: tuple[str, int, int, int, int, bool] | None = None
         self.closing = False
+        self.strata_runtime = StrataRuntime()
+        self.strata_busy = False
+        self.strata_token = None
+        self.strata_panels = []
+        self.strata_load_buttons = []
+        self.strata_action_buttons = []
         self.selected_paths: set[str] = set()
         self.single_image_path: Path | None = None
         self.single_media_path: Path | None = None
@@ -1488,8 +1449,8 @@ class CaptionApp:
         self._typography_bucket: str | None = None
         self._window_suspended = False
         self._window_resume_after_id = None
-        self._window_resume_attempts = 0
         self._window_watch_after_id = None
+        self._window_modal_grab: tuple[str, str] | None = None
         self.theme_buttons: dict[str, list[ttk.Button]] = {
             "night": [],
             "day": [],
@@ -1621,6 +1582,9 @@ class CaptionApp:
                 continue
         if "custom" not in self.provider_icons and "connection" in self.provider_icons:
             self.provider_icons["custom"] = self.provider_icons["connection"]
+        for provider_key in PUBLIC_PROVIDER_KEYS:
+            if provider_key not in self.provider_icons and "connection" in self.provider_icons:
+                self.provider_icons[provider_key] = self.provider_icons["connection"]
 
     def _configure_style(self, apply_global_palette: bool = True) -> None:
         style = ttk.Style(self.root)
@@ -1683,6 +1647,7 @@ class CaptionApp:
         style.configure("Muted.TLabel", foreground=COLORS["muted"])
         style.configure("Title.TLabel", foreground=COLORS["text"], font=title_font)
         style.configure("SectionTitle.TLabel", foreground=COLORS["text"], font=(ui_font, UI_SECTION_SIZE, "bold"))
+        style.configure("Surface.SectionTitle.TLabel", background=COLORS["surface"], foreground=COLORS["text"], font=(ui_font, UI_SECTION_SIZE, "bold"))
         style.configure("CenterTitle.TLabel", foreground=COLORS["text"], font=(ui_font, 22, "bold"))
         style.configure("TopbarTitle.TLabel", background=COLORS["topbar"], foreground=COLORS["text"], font=(ui_font, 17, "bold"))
         style.configure("TopbarBrand.TLabel", background=COLORS["topbar"], foreground=COLORS["accent"], font=(LATIN_FONT, UI_SMALL_SIZE, "bold"))
@@ -2336,6 +2301,10 @@ class CaptionApp:
             self._sync_classic_palette_widgets(THEMES[self.theme_key])
             self._apply_native_theme()
             self._refresh_toolbar_icons()
+            for name in ("seed_random_button", "single_seed_random_button"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.configure(image=self._sampling_dice_icon())
             self._refresh_theme_buttons()
             self._adaptive_typography(force=True)
         finally:
@@ -2374,6 +2343,11 @@ class CaptionApp:
             self._render_single_image()
             self._render_single_media_preview()
             self._render_single_timeline()
+        self.semantic_icon_labels = [
+            (label, tone)
+            for label, tone in self.semantic_icon_labels
+            if label.winfo_exists()
+        ]
         for label, tone in self.semantic_icon_labels:
             label.configure(
                 background=COLORS[f"semantic_{tone}"],
@@ -2570,25 +2544,68 @@ class CaptionApp:
             self.task_settings_canvas.yview_moveto(1.0)
 
     def _window_is_iconic(self) -> bool:
+        hwnd = _windows_root_hwnd(self.root)
+        if hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                is_iconic = user32.IsIconic
+                is_iconic.argtypes = [wintypes.HWND]
+                is_iconic.restype = wintypes.BOOL
+                return bool(is_iconic(wintypes.HWND(hwnd)))
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
         try:
-            if str(self.root.state()) == "iconic":
-                return True
+            return str(self.root.state()) == "iconic"
         except tk.TclError:
             return False
-        hwnd = _windows_root_hwnd(self.root)
-        if not hwnd:
-            return False
+
+    def _release_minimized_grab(self) -> None:
+        # Tk on Windows rejects SC_RESTORE while an unmapped modal window
+        # owns a grab.  The event loop is still alive, but taskbar clicks do
+        # nothing.  Release the grab before waiting for a restore event.
+        # Use Tcl paths because combobox popdowns are not Python widgets.
         try:
-            user32 = ctypes.windll.user32
-            is_iconic = user32.IsIconic
-            is_iconic.argtypes = [wintypes.HWND]
-            is_iconic.restype = wintypes.BOOL
-            return bool(is_iconic(wintypes.HWND(hwnd)))
-        except (AttributeError, OSError, TypeError, ValueError):
-            return False
+            grab = str(self.root.tk.call("grab", "current", self.root._w))
+            if not grab:
+                return
+            self.root.tk.call("grab", "release", grab)
+            top = str(self.root.tk.call("winfo", "toplevel", grab))
+            if (
+                top != self.root._w
+                and not self.root.tk.getboolean(
+                    self.root.tk.call("wm", "overrideredirect", top)
+                )
+            ):
+                self._window_modal_grab = (grab, top)
+        except tk.TclError:
+            pass
+
+    def _restore_minimized_grab(self) -> None:
+        saved = self._window_modal_grab
+        self._window_modal_grab = None
+        if saved is None:
+            return
+        grab, top = saved
+        try:
+            if not self.root.tk.getboolean(self.root.tk.call("winfo", "exists", grab)):
+                return
+            # Do not replace a new modal opened while background work ran.
+            if self.root.tk.call("grab", "current", self.root._w):
+                return
+            self.root.tk.call("wm", "deiconify", top)
+            self.root.tk.call("raise", top)
+            self.root.tk.call("grab", "set", grab)
+            self.root.tk.call("focus", grab)
+        except tk.TclError:
+            pass
 
     def _suspend_window_for_minimize(self) -> None:
-        if self.closing or self._window_suspended:
+        if self.closing:
+            return
+        # Also release a dialog/combobox opened by a background completion
+        # after the main window was already minimized.
+        self._release_minimized_grab()
+        if self._window_suspended:
             return
         self._window_suspended = True
         if self._window_resume_after_id is not None:
@@ -2619,16 +2636,10 @@ class CaptionApp:
     def _window_mapped(self, event) -> None:
         if self.closing or event.widget is not self.root or not self._window_suspended:
             return
-        # A Windows taskbar restore can deliver <Map> while Tk still reports
-        # the old iconic state for one event loop turn.  Do not leave the
-        # window in the suspended path indefinitely; retry briefly and then
-        # explicitly bring the root to the foreground.
-        self._window_resume_attempts = 0
+        # Let the native window manager finish restoring its placement.
+        # Forcing state("normal") here loses the user's maximized state.
         if self._window_resume_after_id is not None:
-            try:
-                self.root.after_cancel(self._window_resume_after_id)
-            except tk.TclError:
-                pass
+            return
         self._window_resume_after_id = self.root.after(
             45, self._resume_after_window_map
         )
@@ -2639,48 +2650,40 @@ class CaptionApp:
             return
         try:
             state = str(self.root.state())
+            if self._window_is_iconic():
+                self._suspend_window_for_minimize()
+            elif state in {"normal", "zoomed"} and self._window_suspended:
+                self._resume_after_window_map()
         except tk.TclError:
-            return
-        if state == "iconic" or self._window_is_iconic():
-            self._suspend_window_for_minimize()
-        elif state == "normal" and self._window_suspended:
-            self._resume_after_window_map()
-        try:
-            self._window_watch_after_id = self.root.after(
-                250, self._watch_window_state
-            )
-        except tk.TclError:
-            self._window_watch_after_id = None
+            pass
+        finally:
+            # A failed layout must not permanently stop restore monitoring.
+            if not self.closing:
+                try:
+                    self._window_watch_after_id = self.root.after(
+                        250, self._watch_window_state
+                    )
+                except tk.TclError:
+                    self._window_watch_after_id = None
 
     def _resume_after_window_map(self) -> None:
+        pending = self._window_resume_after_id
         self._window_resume_after_id = None
-        if self.closing:
-            return
-        self._window_resume_attempts += 1
-        try:
-            # Restore at the native window-manager level first.  Tk's state
-            # can lag behind Explorer after a taskbar click, so checking it
-            # before this call used to abandon recovery permanently.
-            restore_windows_window(self.root)
-            self.root.deiconify()
-            self.root.state("normal")
-            self.root.update_idletasks()
-            self.root.lift()
-            self.root.focus_force()
-        except tk.TclError:
+        if pending is not None:
+            try:
+                self.root.after_cancel(pending)
+            except tk.TclError:
+                pass
+        if self.closing or not self._window_suspended:
             return
         try:
-            state = str(self.root.state())
+            if self._window_is_iconic() or str(self.root.state()) == "withdrawn":
+                return
         except tk.TclError:
             return
-        if state in {"iconic", "withdrawn"}:
-            if self._window_resume_attempts < 20:
-                self._window_resume_after_id = self.root.after(
-                    100, self._resume_after_window_map
-                )
-            return
-        self._window_resume_attempts = 0
         self._window_suspended = False
+        self._restore_minimized_grab()
+        self._schedule_theme_sync()
         if self.workspace_frame.winfo_manager() != "pack":
             return
         self._layout_workspace_header(self.workspace_header.winfo_width())
@@ -2817,7 +2820,7 @@ class CaptionApp:
                 return
         except tk.TclError:
             return
-        wraplength = max(180, (int(width) - 50) // 2)
+        wraplength = max(180, int(width) - 50)
         for label in getattr(self, "system_runtime_descriptions", ()):
             label.configure(wraplength=wraplength)
 
@@ -2940,7 +2943,8 @@ class CaptionApp:
         tone: str = "blue",
         subtitle: str = "",
     ) -> ttk.Frame:
-        row = ttk.Frame(parent)
+        surface = str(parent.cget("style")) in {"Surface.TFrame", "SectionCard.TFrame"}
+        row = ttk.Frame(parent, style="Surface.TFrame" if surface else "TFrame")
         icon = tk.Label(
             row,
             text=symbol,
@@ -2953,15 +2957,85 @@ class CaptionApp:
         )
         icon.pack(side=tk.LEFT, padx=(0, 9))
         self.semantic_icon_labels.append((icon, tone))
-        copy = ttk.Frame(row)
+        copy = ttk.Frame(row, style="Surface.TFrame" if surface else "TFrame")
         copy.pack(side=tk.LEFT, fill=tk.X, expand=True)
         row.copy_frame = copy
-        ttk.Label(copy, text=title, style="SectionTitle.TLabel").pack(anchor=tk.W)
+        ttk.Label(copy, text=title, style="Surface.SectionTitle.TLabel" if surface else "SectionTitle.TLabel").pack(anchor=tk.W)
         if subtitle:
-            subtitle_label = ttk.Label(copy, text=subtitle, style="Muted.TLabel")
-            subtitle_label.pack(anchor=tk.W, pady=(1, 0))
+            subtitle_label = ttk.Label(copy, text=subtitle, style="SurfaceMuted.TLabel" if surface else "Muted.TLabel")
+            subtitle_label.pack(fill=tk.X, anchor=tk.W, pady=(1, 0))
+            self._wrap_label_to_width(subtitle_label)
             row.subtitle_label = subtitle_label
         return row
+
+    @staticmethod
+    def _wrap_label_to_width(label: ttk.Label) -> None:
+        def resized(event) -> None:
+            width = max(40, event.width - 2)
+            if abs(int(str(label.cget("wraplength")) or "0") - width) > 2:
+                label.configure(wraplength=width)
+
+        label.bind("<Configure>", resized, add="+")
+
+    @staticmethod
+    def _layout_platform_form(form: ttk.Frame) -> None:
+        """Reserve action space and give long addresses a complete row."""
+        form.configure(style="Surface.TFrame")
+        for row in form.winfo_children():
+            children = row.winfo_children()
+            if not children or not isinstance(children[0], ttk.Label):
+                continue
+            for child in children:
+                child.pack_forget()
+            row.configure(style="Surface.TFrame")
+            label, *controls = children
+            stacked = label.cget("text") in {"本地方式", "接口地址", "接口类型"}
+            label.configure(width=0 if stacked else 8)
+            row.grid_columnconfigure(0, weight=1 if stacked else 0)
+            row.grid_columnconfigure(1, weight=0 if stacked else 1)
+            label.grid(
+                row=0, column=0, columnspan=len(controls) if stacked else 1,
+                sticky=tk.W, pady=(0, 4) if stacked else 0,
+                padx=0 if stacked else (0, 8),
+            )
+            for column, control in enumerate(controls):
+                if isinstance(control, (ttk.Entry, ttk.Combobox)):
+                    control.configure(width=1)
+                if isinstance(control, ttk.Button):
+                    control.configure(width=6)
+                control.grid(
+                    row=1 if stacked else 0,
+                    column=column if stacked else column + 1, sticky=tk.EW,
+                    padx=(6, 0) if column else 0,
+                )
+
+    def _layout_workspace_columns(self, event=None) -> None:
+        if event is not None and event.widget is not self.workspace:
+            return
+        width = event.width if event is not None else self.workspace.winfo_width()
+        if width <= 1:
+            return
+        left = min(WORKSPACE_LEFT_WIDTH, max(300, int(width * 0.28)))
+        right = min(WORKSPACE_RIGHT_WIDTH - 30, max(290, int(width * 0.25)))
+        dimensions = (left, right)
+        if dimensions == getattr(self, "_workspace_column_sizes", None):
+            return
+        self._workspace_column_sizes = dimensions
+        self.workspace_left_panel.configure(width=left)
+        self.workspace_right_panel.configure(width=right)
+        self.workspace.grid_columnconfigure(0, minsize=left)
+        self.workspace.grid_columnconfigure(1, minsize=0)
+        self.workspace.grid_columnconfigure(2, minsize=right)
+
+    def _layout_single_columns(self, event) -> None:
+        if event.widget is not self.single_content_host or event.width <= 1:
+            return
+        width = min(WORKSPACE_LEFT_WIDTH, max(300, int(event.width * 0.28)))
+        if width == getattr(self, "_single_column_width", None):
+            return
+        self._single_column_width = width
+        self.single_settings_column.configure(width=width)
+        self.single_content_host.grid_columnconfigure(0, minsize=width + 14)
 
     def _build_ui(self) -> None:
         self.semantic_icon_labels: list[tuple[tk.Label, str]] = []
@@ -3257,7 +3331,7 @@ class CaptionApp:
         self.focus_label_var = tk.StringVar(value="训练主体")
         self.trigger_word_var = tk.StringVar()
         self.local_model_var = tk.StringVar()
-        self.local_runtime_var = tk.StringVar(value="huggingface")
+        self.local_runtime_var = tk.StringVar(value="strata")
         self.lmstudio_base_url_var = tk.StringVar(
             value="http://localhost:1234/v1"
         )
@@ -3277,6 +3351,15 @@ class CaptionApp:
         )
         self.enable_mtp_var = tk.BooleanVar(value=False)
         self.remove_thinking_tags_var = tk.BooleanVar(value=True)
+        strata_saved = self.settings.get("strata_options") or {}
+        self.strata_vars = {key: tk.StringVar(value=str(strata_saved.get(key) or "")) for key in (
+            "runtime_dir", "model_path", "vision_path", "ple_path", "mtp_path", "tokenizer_path",
+        )}
+        self.strata_context_var = tk.IntVar(value=int(strata_saved.get("context_length") or STRATA_CONTEXT_DEFAULT))
+        self.strata_effort_var = tk.StringVar(value=STRATA_EFFORT_LABELS.get(strata_saved.get("reasoning_effort", "off"), STRATA_EFFORT_LABELS["off"]))
+        self.strata_penalty_window_var = tk.IntVar(value=int(strata_saved.get("penalty_last_n", 64)))
+        self.strata_sampling_frames = []
+        self.strata_status_var = tk.StringVar(value="选择 Qwen4 主模型，自动匹配视觉塔、PLE 与分词器")
 
         body = ttk.Frame(self.workspace_frame, padding=(10, 10, 10, 8))
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -3287,11 +3370,12 @@ class CaptionApp:
         # most room.  Fixed minimums prevent the text-heavy side panels from
         # being squeezed into clipped labels when the window is resized.
         workspace.grid_columnconfigure(0, minsize=WORKSPACE_LEFT_WIDTH, weight=0)
-        workspace.grid_columnconfigure(1, minsize=WORKSPACE_CENTER_WIDTH, weight=1)
+        workspace.grid_columnconfigure(1, minsize=0, weight=1)
         workspace.grid_columnconfigure(2, minsize=WORKSPACE_RIGHT_WIDTH, weight=0)
         self.workspace = workspace
 
-        left_panel = ttk.Frame(workspace, padding=(0, 0, 12, 0))
+        left_panel = ttk.Frame(workspace, width=WORKSPACE_LEFT_WIDTH, padding=(0, 0, 12, 0))
+        left_panel.pack_propagate(False)
         left_panel.grid(row=0, column=0, sticky="nsew")
         table_panel = ttk.Frame(workspace, padding=(0, 0, 10, 0))
         table_panel.grid(row=0, column=1, sticky="nsew")
@@ -3301,6 +3385,9 @@ class CaptionApp:
         preview_panel = ttk.Frame(workspace, width=WORKSPACE_RIGHT_WIDTH)
         preview_panel.pack_propagate(False)
         preview_panel.grid(row=0, column=2, sticky="nsew")
+        self.workspace_left_panel = left_panel
+        self.workspace_right_panel = preview_panel
+        workspace.bind("<Configure>", self._layout_workspace_columns, add="+")
 
         left_scroll_host = ttk.Frame(left_panel)
         left_scroll_host.pack(fill=tk.BOTH, expand=True)
@@ -3360,6 +3447,7 @@ class CaptionApp:
         platform_form.pack(fill=tk.X, pady=(10, 0))
         self.provider_label_var = tk.StringVar()
         self.model_label_var = tk.StringVar()
+        self.api_route_label_var = tk.StringVar()
         self.billing_var = tk.StringVar()
 
         backend_row = ttk.Frame(platform_form)
@@ -3401,6 +3489,16 @@ class CaptionApp:
         self.provider_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.provider_box.bind("<<ComboboxSelected>>", self._provider_changed)
 
+        self.api_route_row = ttk.Frame(platform_form)
+        self.api_route_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(self.api_route_row, text="接口类型", style="Surface.TLabel").pack(side=tk.LEFT)
+        self.api_route_box = ttk.Combobox(
+            self.api_route_row, textvariable=self.api_route_label_var, state="readonly", width=1
+        )
+        self.api_route_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.api_route_box.bind("<<ComboboxSelected>>", self._api_route_changed)
+        self.api_route_tooltip = ToolTip(self.api_route_box, "接口地址与模型 ID 随所选接口类型同步；失败时不会自动切换套餐或计费方式。")
+
         model_row = ttk.Frame(platform_form)
         model_row.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(model_row, text="模型", style="Surface.TLabel", width=10).pack(
@@ -3415,6 +3513,7 @@ class CaptionApp:
         )
         self.model_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.model_box.bind("<<ComboboxSelected>>", self._model_changed)
+        self.model_box.bind("<FocusOut>", self._model_changed)
 
         endpoint_row = ttk.Frame(platform_form)
         self.endpoint_row = endpoint_row
@@ -3459,7 +3558,7 @@ class CaptionApp:
             runtime_row,
             textvariable=self.local_runtime_label_var,
             state="readonly",
-            values=list(LOCAL_RUNTIME_OPTIONS),
+            values=LOCAL_RUNTIME_CHOICES,
             width=24,
         )
         self.local_runtime_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -3475,21 +3574,24 @@ class CaptionApp:
         self.local_runtime_box.bind(
             "<<ComboboxSelected>>", workspace_local_runtime_changed
         )
-        ttk.Label(
-            platform_card,
-            text="本地模式可切换 Hugging Face、LM Studio 和 llama.cpp。",
-            style="Muted.TLabel",
-            wraplength=370,
-            justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(8, 0))
-
-        ttk.Label(
+        self._layout_platform_form(platform_form)
+        self._build_strata_panel(platform_form)
+        self.platform_setup_note_var = tk.StringVar()
+        setup_note = ttk.Label(
+            platform_card, textvariable=self.platform_setup_note_var,
+            style="SurfaceMuted.TLabel", justify=tk.LEFT,
+        )
+        setup_note.pack(fill=tk.X, pady=(8, 0))
+        self._wrap_label_to_width(setup_note)
+        platform_status = ttk.Label(
             platform_card,
             textvariable=self.platform_status_var,
-            style="Muted.TLabel",
+            style="SurfaceMuted.TLabel",
             wraplength=370,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(10, 0))
+        )
+        platform_status.pack(fill=tk.X, pady=(10, 0))
+        self._wrap_label_to_width(platform_status)
 
         self.sampling_shell = ttk.Frame(
             left_content, style="Surface.TFrame", padding=(12, 10)
@@ -3816,10 +3918,12 @@ class CaptionApp:
             task_intro, textvariable=self.workflow_mode_var,
             style="Title.TLabel",
         ).pack(side=tk.LEFT)
-        ttk.Label(
+        task_platform_status = ttk.Label(
             self.task_settings_content, textvariable=self.platform_status_var,
             style="Muted.TLabel",
-        ).pack(fill=tk.X, pady=(0, 8))
+        )
+        task_platform_status.pack(fill=tk.X, pady=(0, 8))
+        self._wrap_label_to_width(task_platform_status)
 
         format_row = ttk.Frame(
             self.task_settings_content,
@@ -3871,16 +3975,16 @@ class CaptionApp:
         ).grid(row=1, column=0, sticky=tk.W)
         self.focus_box = ttk.Combobox(
             strategy, textvariable=self.focus_label_var, state="readonly",
-            values=list(FOCUS_OPTIONS), width=16,
+            values=list(FOCUS_OPTIONS), width=1,
         )
         self.focus_box.bind(
             "<MouseWheel>", self._form_control_mousewheel, add="+"
         )
-        self.focus_box.grid(row=1, column=1, sticky=tk.EW, padx=(10, 0))
+        self.focus_box.grid(row=1, column=1, columnspan=3, sticky=tk.EW, padx=(10, 0))
         ttk.Label(
             strategy, text="并发", style="Surface.TLabel"
         ).grid(
-            row=1, column=2, sticky=tk.W, padx=(10, 0)
+            row=2, column=0, sticky=tk.W, pady=(8, 0)
         )
         self.concurrency_box = ttk.Spinbox(
             strategy, from_=1, to=MAX_CONCURRENCY, width=4,
@@ -3889,20 +3993,20 @@ class CaptionApp:
         self.concurrency_box.bind(
             "<MouseWheel>", self._form_control_mousewheel, add="+"
         )
-        self.concurrency_box.grid(row=1, column=3, sticky=tk.W, padx=(6, 0))
+        self.concurrency_box.grid(row=2, column=1, sticky=tk.W, padx=(10, 0), pady=(8, 0))
         ttk.Label(
             strategy, text="触发词", style="Surface.TLabel"
         ).grid(
-            row=2, column=0, sticky=tk.W, pady=(8, 0)
+            row=3, column=0, sticky=tk.W, pady=(8, 0)
         )
         ttk.Entry(strategy, textvariable=self.trigger_word_var).grid(
-            row=2, column=1, columnspan=3, sticky=tk.EW,
+            row=3, column=1, columnspan=3, sticky=tk.EW,
             padx=(10, 0), pady=(8, 0),
         )
         ttk.Checkbutton(
             strategy, text="跳过有效 TXT", variable=self.skip_var,
             style="Surface.TCheckbutton",
-        ).grid(row=3, column=1, columnspan=3, sticky=tk.W, pady=(8, 0))
+        ).grid(row=4, column=1, columnspan=3, sticky=tk.W, pady=(8, 0))
         strategy.grid_columnconfigure(1, weight=1)
 
         self.sampling_expanded = False
@@ -4009,16 +4113,20 @@ class CaptionApp:
         self.single_content_host.pack(fill=tk.BOTH, expand=True)
         self.single_content_host.grid_rowconfigure(0, weight=1)
         self.single_content_host.grid_columnconfigure(0, minsize=430, weight=0)
-        self.single_content_host.grid_columnconfigure(1, minsize=760, weight=1)
+        self.single_content_host.grid_columnconfigure(1, minsize=0, weight=1)
         self.single_settings_column = ttk.Frame(
             self.single_content_host, width=WORKSPACE_LEFT_WIDTH
         )
         self.single_settings_column.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         self.single_settings_column.grid_propagate(False)
+        self.single_settings_column.pack_propagate(False)
         self.single_mode_host = ttk.Frame(self.single_content_host)
         self.single_mode_host.grid(row=0, column=1, sticky="nsew")
         self.single_mode_host.grid_rowconfigure(0, weight=1)
         self.single_mode_host.grid_columnconfigure(0, weight=1)
+        self.single_content_host.bind(
+            "<Configure>", self._layout_single_columns, add="+"
+        )
         self.single_image_frame = ttk.Frame(self.single_mode_host)
         self.single_media_frame = ttk.Frame(self.single_mode_host)
         # Match the image/video workbench inspector: a compact platform card,
@@ -4106,13 +4214,14 @@ class CaptionApp:
             state=tk.DISABLED,
             command=self.start_single_image_reverse,
         )
-        self.single_image_run_button.pack(side=tk.RIGHT)
+        image_actions.grid_columnconfigure((0, 1), weight=1, uniform="result-actions")
+        self.single_image_run_button.grid(row=0, column=0, columnspan=2, sticky=tk.EW)
         ttk.Button(
-            image_actions, text="保存结果", command=self.save_single_result
-        ).pack(side=tk.RIGHT, padx=(0, 7))
+            image_actions, text="复制结果", width=1, command=self.copy_single_result
+        ).grid(row=1, column=0, sticky=tk.EW, padx=(0, 4), pady=(6, 0))
         ttk.Button(
-            image_actions, text="复制结果", command=self.copy_single_result
-        ).pack(side=tk.RIGHT, padx=(0, 7))
+            image_actions, text="保存结果", width=1, command=self.save_single_result
+        ).grid(row=1, column=1, sticky=tk.EW, padx=(4, 0), pady=(6, 0))
 
         media_workspace = ttk.PanedWindow(
             self.single_media_frame, orient=tk.HORIZONTAL
@@ -4415,6 +4524,16 @@ class CaptionApp:
             "<<ComboboxSelected>>", self._provider_changed
         )
 
+        self.single_compact_route_row = ttk.Frame(platform_form)
+        self.single_compact_route_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(self.single_compact_route_row, text="接口类型", style="Surface.TLabel").pack(side=tk.LEFT)
+        self.single_compact_route_box = ttk.Combobox(
+            self.single_compact_route_row, textvariable=self.api_route_label_var, state="readonly", width=1
+        )
+        self.single_compact_route_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.single_compact_route_box.bind("<<ComboboxSelected>>", self._api_route_changed)
+        self.single_route_tooltip = ToolTip(self.single_compact_route_box, "")
+
         model_row = ttk.Frame(platform_form)
         model_row.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(model_row, text="模型", style="Surface.TLabel", width=10).pack(
@@ -4427,6 +4546,7 @@ class CaptionApp:
         self.single_compact_model_box.bind(
             "<<ComboboxSelected>>", self._model_changed
         )
+        self.single_compact_model_box.bind("<FocusOut>", self._model_changed)
 
         local_row = ttk.Frame(platform_form)
         local_row.pack(fill=tk.X, pady=(0, 2))
@@ -4453,27 +4573,44 @@ class CaptionApp:
             runtime_row,
             textvariable=self.local_runtime_label_var,
             state="readonly",
-            values=list(LOCAL_RUNTIME_OPTIONS),
+            values=LOCAL_RUNTIME_CHOICES,
             width=24,
         )
         self.single_compact_runtime_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.single_compact_runtime_box.bind(
             "<<ComboboxSelected>>", self._single_local_runtime_changed
         )
-        ttk.Label(
-            platform_card,
-            text="本地模式可切换 Hugging Face、LM Studio 和 llama.cpp。",
-            style="Muted.TLabel",
-            wraplength=370,
-            justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(
+        self._layout_platform_form(platform_form)
+        self._build_strata_panel(platform_form)
+        setup_note = ttk.Label(
+            platform_card, textvariable=self.platform_setup_note_var,
+            style="SurfaceMuted.TLabel", justify=tk.LEFT,
+        )
+        setup_note.pack(fill=tk.X, pady=(8, 0))
+        self._wrap_label_to_width(setup_note)
+        platform_status = ttk.Label(
             platform_card,
             textvariable=self.platform_status_var,
-            style="Muted.TLabel",
+            style="SurfaceMuted.TLabel",
             wraplength=370,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(10, 0))
+        )
+        platform_status.pack(fill=tk.X, pady=(10, 0))
+        self._wrap_label_to_width(platform_status)
+
+        prompt_card = ttk.Frame(content, style="Surface.TFrame", padding=(12, 11))
+        prompt_card.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(prompt_card, text="标注要求", style="Surface.SectionTitle.TLabel").pack(anchor=tk.W)
+        prompt_summary = ttk.Label(
+            prompt_card, textvariable=self.single_prompt_summary_var,
+            style="SurfaceMuted.TLabel", justify=tk.LEFT,
+        )
+        prompt_summary.pack(fill=tk.X, pady=(7, 5))
+        self._wrap_label_to_width(prompt_summary)
+        self.single_prompt_edit_button = ttk.Button(
+            prompt_card, text="编辑提示词与输出要求", command=self.open_prompt_editor
+        )
+        self.single_prompt_edit_button.pack(fill=tk.X)
 
         self._build_single_sampling_panel(content)
         self._single_compact_platform_card = platform_card
@@ -4573,7 +4710,7 @@ class CaptionApp:
             backend_card,
             textvariable=self.local_runtime_label_var,
             state="readonly",
-            values=list(LOCAL_RUNTIME_OPTIONS),
+            values=LOCAL_RUNTIME_CHOICES,
         )
         self.single_local_runtime_box.grid(
             row=1, column=1, sticky=tk.EW, pady=(0, 8)
@@ -5011,6 +5148,7 @@ class CaptionApp:
             preset_row,
             textvariable=self.sampling_preset_var,
             state="readonly",
+            width=1,
             values=list(SAMPLING_PRESETS),
         )
         self.single_sampling_preset_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
@@ -5026,12 +5164,15 @@ class CaptionApp:
             "选择一组适合视觉反推的起始参数；选择后仍可逐项微调。",
         )
         ToolTip(self.single_sampling_reset_button, "恢复默认采样参数")
+        recommendation = ttk.Label(card, textvariable=self.sampling_recommendation_var, style="SurfaceMuted.TLabel", justify=tk.LEFT)
+        recommendation.pack(fill=tk.X, pady=(0, 7))
+        self._wrap_label_to_width(recommendation)
         self.single_sampling_control_widgets: dict[str, tk.Widget] = {}
         self.single_sampling_control_keys = {}
         variables = {
             "max_tokens": (self.max_tokens_var, 64, 32768, 64),
             "temperature": (self.temperature_var, 0.0, 2.0, 0.05),
-            "top_p": (self.top_p_var, 0.0, 1.0, 0.05),
+            "top_p": (self.top_p_var, 0.01, 1.0, 0.01),
             "top_k": (self.top_k_var, 0, 500, 1),
             "min_p": (self.min_p_var, 0.0, 1.0, 0.01),
             "repeat_penalty": (self.repeat_penalty_var, 0.8, 2.0, 0.01),
@@ -5061,15 +5202,17 @@ class CaptionApp:
                     pady=(0, 7),
                 )
                 label_widget = ttk.Label(
-                    group, text=label, style="Surface.TLabel", anchor=tk.W
+                    group, text=SAMPLING_FIELD_META[key]["title"] + "\n" + SAMPLING_FIELD_META[key]["english"], style="Surface.TLabel", anchor=tk.W
                 )
                 label_widget.pack(fill=tk.X)
+                self._wrap_label_to_width(label_widget)
                 control = ttk.Spinbox(
                     group,
                     from_=minimum,
                     to=maximum,
                     increment=increment,
                     textvariable=variable,
+                    width=1,
                 )
                 control.pack(fill=tk.X, pady=(3, 0))
                 ToolTip(label_widget, SAMPLING_FIELD_META[key]["hint"])
@@ -5080,18 +5223,18 @@ class CaptionApp:
                 self.single_sampling_control_widgets[label] = control
                 self.single_sampling_control_keys[key] = control
 
-        add_section("基础采样", ("max_tokens", "temperature", "top_p", "top_k"))
-        add_section(
-            "质量与重复控制",
-            ("min_p", "repeat_penalty", "frequency_penalty", "presence_penalty"),
-        )
+        for title, keys in SAMPLING_SECTIONS:
+            add_section(title, keys)
+        self._build_strata_sampling_controls(card)
 
-        ttk.Label(
+        seed_heading = ttk.Label(
             card,
             text=SAMPLING_FIELD_META["seed"]["label"],
             style="SurfaceSection.TLabel",
             anchor=tk.W,
-        ).pack(fill=tk.X, pady=(7, 5))
+        )
+        seed_heading.pack(fill=tk.X, pady=(7, 5))
+        self.strata_sampling_frames[-1].qianyi_next_widget = seed_heading
         seed_group = ttk.Frame(card, style="Surface.TFrame")
         seed_group.pack(fill=tk.X, pady=(0, 7))
         seed_row = ttk.Frame(seed_group, style="Surface.TFrame")
@@ -5101,7 +5244,7 @@ class CaptionApp:
         self.single_seed_entry.grid(row=0, column=0, sticky=tk.EW)
         self.single_seed_random_button = ttk.Button(
             seed_row,
-            text="⚅",
+            image=self._sampling_dice_icon(),
             width=3,
             style="Icon.TButton",
             command=self.randomize_sampling_seed,
@@ -5194,7 +5337,7 @@ class CaptionApp:
         )
 
     def _single_load_api_key(self, force: bool = False) -> None:
-        provider_key = self._provider_key()
+        provider_key = self._api_credential_key()
         if not force and self.single_api_key_provider_key == provider_key:
             return
         self._single_capture_api_key()
@@ -5234,6 +5377,7 @@ class CaptionApp:
 
     def _single_clear_api_key(self) -> None:
         provider_key = self._provider_key()
+        credential_key = self._api_credential_key()
         if not messagebox.askyesno(
             "清除 API Key",
             f"确定清除 {API_PROVIDERS[provider_key].label} 已保存的 API Key？",
@@ -5241,11 +5385,11 @@ class CaptionApp:
         ):
             return
         try:
-            self.settings_store.set_api_key("", provider_key)
+            self.settings_store.set_api_key("", credential_key)
         except OSError as error:
             self.single_platform_feedback_var.set(f"清除失败：{error}")
             return
-        self.single_api_key_drafts[provider_key] = ""
+        self.single_api_key_drafts[credential_key] = ""
         self.single_api_key_placeholder = ""
         self.single_api_key_var.set("")
         self.single_stored_key_var.set("未设置")
@@ -5269,7 +5413,7 @@ class CaptionApp:
         provider_key = self._provider_key()
         model_key = self._model_key() if provider_key == DEFAULT_PROVIDER_KEY else ""
         typed = self.single_api_key_var.get().strip()
-        secret = typed if typed and typed != self.single_api_key_placeholder else self.settings_store.get_api_key(provider_key)
+        secret = typed if typed and typed != self.single_api_key_placeholder else self.settings_store.get_api_key(self._api_credential_key())
         endpoint = self.custom_endpoint_var.get().strip()
         if not secret and provider_key != "custom":
             self.single_connection_state_var.set("● 请先填写 API Key")
@@ -5315,7 +5459,7 @@ class CaptionApp:
         typed = self.single_api_key_var.get().strip()
         has_key = bool(
             (typed and typed != self.single_api_key_placeholder)
-            or self.settings_store.get_api_key(provider_key)
+            or self.settings_store.get_api_key(self._api_credential_key())
         )
         try:
             concurrency = int(self.concurrency_var.get())
@@ -5338,6 +5482,7 @@ class CaptionApp:
             concurrency=concurrency,
             context_length=self.llama_context_length_var.get(),
             gpu_layers=self.llama_gpu_layers_var.get(),
+            strata_options=self._strata_options(),
         )
         lines = ["✓ " if result.get("ok") else "✕ "]
         lines.append(
@@ -5590,8 +5735,8 @@ class CaptionApp:
             image=self.provider_icons.get(provider_key, ""),
         )
         self.single_model_box.configure(
-            values=([item.label for item in MODELS.values()] if provider_key == DEFAULT_PROVIDER_KEY else list(provider.model_suggestions)),
-            state=(tk.DISABLED if is_local else (tk.NORMAL if provider.allows_custom_endpoint else "readonly")),
+            values=active_model_choices(provider_key, self._api_route().key),
+            state=tk.DISABLED if is_local else tk.NORMAL,
         )
         self.single_api_key_entry.configure(state=tk.DISABLED if is_local else tk.NORMAL)
         self.single_test_connection_button.configure(state=tk.DISABLED if is_local else tk.NORMAL)
@@ -5610,7 +5755,9 @@ class CaptionApp:
         else:
             self.single_route_label.grid_remove()
             self.single_route_entry.grid_remove()
-            self.single_route_note.grid_remove()
+            self.single_route_note.grid()
+            route = self._api_route()
+            self.single_route_note_var.set(f"{route.label}\n{route.chat_url.removesuffix('/chat/completions')}")
             self.single_route_entry.configure(state=tk.DISABLED)
         for widget in self.single_local_widgets:
             widget.grid() if is_huggingface else widget.grid_remove()
@@ -5671,9 +5818,9 @@ class CaptionApp:
                 self.single_sampling_control_keys,
                 is_local=is_local,
                 is_lmstudio=is_lmstudio,
-                supported=None if is_local else provider.supported_parameters,
+                supported=None if is_local else self._api_supported_parameters(),
             )
-        self.single_mtp_switch.set_enabled(is_huggingface)
+        self.single_mtp_switch.set_enabled(is_huggingface or (is_local and runtime == "strata"))
         self.single_thinking_switch.set_enabled(True)
 
     def _refresh_single_compact_platform_controls(self) -> None:
@@ -5694,15 +5841,11 @@ class CaptionApp:
             state=tk.DISABLED if is_local else "readonly",
         )
         self.single_compact_model_box.configure(
-            values=(
-                [model.label for model in MODELS.values()]
-                if provider_key == DEFAULT_PROVIDER_KEY
-                else list(provider.model_suggestions)
-            ),
+            values=active_model_choices(provider_key, self._api_route().key),
             state=(
                 tk.DISABLED
                 if is_local
-                else (tk.NORMAL if provider.allows_custom_endpoint else "readonly")
+                else tk.NORMAL
             ),
         )
         self.single_compact_local_model_entry.configure(
@@ -5714,6 +5857,7 @@ class CaptionApp:
         self.single_compact_runtime_box.configure(
             state="readonly" if is_local else tk.DISABLED
         )
+        self._refresh_strata_panels()
         if hasattr(self, "single_sampling_support_var"):
             self.single_sampling_support_var.set(self.sampling_support_var.get())
             is_lmstudio = is_local and self.local_runtime_var.get() == "lmstudio"
@@ -5728,11 +5872,12 @@ class CaptionApp:
                 self.single_sampling_control_keys,
                 is_local=is_local,
                 is_lmstudio=is_lmstudio,
-                supported=None if is_local else provider.supported_parameters,
+                supported=None if is_local else self._api_supported_parameters(),
             )
 
     def _build_sampling_panel(self, parent: ttk.Frame) -> None:
         self.sampling_support_var = tk.StringVar()
+        self.sampling_recommendation_var = tk.StringVar()
         heading = ttk.Frame(parent, style="Surface.TFrame")
         heading.pack(fill=tk.X, pady=(0, 7))
         # Keep the value for internal compatibility, but do not render the
@@ -5753,10 +5898,10 @@ class CaptionApp:
             actions,
             textvariable=self.sampling_preset_var,
             state="readonly",
-            width=16,
+            width=1,
             values=list(SAMPLING_PRESETS),
         )
-        self.sampling_preset_box.pack(side=tk.LEFT, padx=(8, 0))
+        self.sampling_preset_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
         self.sampling_preset_box.bind(
             "<<ComboboxSelected>>", self.apply_sampling_preset
         )
@@ -5778,6 +5923,9 @@ class CaptionApp:
         self.sampling_reset_tooltip = ToolTip(
             self.sampling_reset_button, "恢复默认采样参数"
         )
+        recommendation = ttk.Label(heading, textvariable=self.sampling_recommendation_var, style="SurfaceMuted.TLabel", justify=tk.LEFT)
+        recommendation.pack(fill=tk.X, pady=(6, 0))
+        self._wrap_label_to_width(recommendation)
         self.max_tokens_var = tk.IntVar(value=DEFAULT_SAMPLING["max_tokens"])
         self.temperature_var = tk.DoubleVar(value=DEFAULT_SAMPLING["temperature"])
         self.top_p_var = tk.DoubleVar(value=DEFAULT_SAMPLING["top_p"])
@@ -5798,7 +5946,7 @@ class CaptionApp:
         variables = {
             "max_tokens": (self.max_tokens_var, 64, 32768, 64),
             "temperature": (self.temperature_var, 0.0, 2.0, 0.05),
-            "top_p": (self.top_p_var, 0.0, 1.0, 0.05),
+            "top_p": (self.top_p_var, 0.01, 1.0, 0.01),
             "top_k": (self.top_k_var, 0, 500, 1),
             "min_p": (self.min_p_var, 0.0, 1.0, 0.01),
             "repeat_penalty": (self.repeat_penalty_var, 0.8, 2.0, 0.01),
@@ -5826,16 +5974,17 @@ class CaptionApp:
                     pady=(0, 7),
                 )
                 label_widget = ttk.Label(
-                    group, text=label, style="Surface.TLabel", anchor=tk.W
+                    group, text=SAMPLING_FIELD_META[key]["title"] + "\n" + SAMPLING_FIELD_META[key]["english"], style="Surface.TLabel", anchor=tk.W
                 )
                 label_widget.pack(fill=tk.X)
+                self._wrap_label_to_width(label_widget)
                 control = ttk.Spinbox(
                     group,
                     from_=minimum,
                     to=maximum,
                     increment=increment,
                     textvariable=variable,
-                    width=9,
+                    width=1,
                 )
                 control.pack(fill=tk.X, pady=(3, 0))
                 ToolTip(label_widget, SAMPLING_FIELD_META[key]["hint"])
@@ -5846,18 +5995,18 @@ class CaptionApp:
                 self.sampling_control_widgets[label] = control
                 self.sampling_control_keys[key] = control
 
-        add_section("基础采样", ("max_tokens", "temperature", "top_p", "top_k"))
-        add_section(
-            "质量与重复控制",
-            ("min_p", "repeat_penalty", "frequency_penalty", "presence_penalty"),
-        )
+        for title, keys in SAMPLING_SECTIONS:
+            add_section(title, keys)
+        self._build_strata_sampling_controls(parent)
 
-        ttk.Label(
+        seed_heading = ttk.Label(
             parent,
             text=SAMPLING_FIELD_META["seed"]["label"],
             style="SurfaceSection.TLabel",
             anchor=tk.W,
-        ).pack(fill=tk.X, pady=(7, 5))
+        )
+        seed_heading.pack(fill=tk.X, pady=(7, 5))
+        self.strata_sampling_frames[-1].qianyi_next_widget = seed_heading
         seed_group = ttk.Frame(parent, style="Surface.TFrame")
         seed_group.pack(fill=tk.X, pady=(0, 7))
         seed_row = ttk.Frame(seed_group, style="Surface.TFrame")
@@ -5867,7 +6016,7 @@ class CaptionApp:
         self.seed_entry.grid(row=0, column=0, sticky=tk.EW)
         self.seed_random_button = ttk.Button(
             seed_row,
-            text="⚅",
+            image=self._sampling_dice_icon(),
             width=3,
             style="Icon.TButton",
             command=self.randomize_sampling_seed,
@@ -5894,6 +6043,47 @@ class CaptionApp:
             wraplength=370,
             justify=tk.LEFT,
         ).pack(anchor=tk.W, fill=tk.X, pady=(2, 0))
+
+    def _sampling_dice_icon(self):
+        if not hasattr(self, "_sampling_dice_images"):
+            self._sampling_dice_images = {}
+        if self.theme_key not in self._sampling_dice_images:
+            drawing = Image.new("RGBA", (72, 72))
+            pen = ImageDraw.Draw(drawing)
+            color = COLORS["text"]
+            pen.rounded_rectangle((7, 7, 65, 65), radius=12, outline=color, width=5)
+            for x, y in ((23, 23), (49, 23), (36, 36), (23, 49), (49, 49)):
+                pen.ellipse((x - 4, y - 4, x + 4, y + 4), fill=color)
+            self._sampling_dice_images[self.theme_key] = ImageTk.PhotoImage(drawing.resize((24, 24), Image.Resampling.LANCZOS), master=self.root)
+            drawing.close()
+        return self._sampling_dice_images[self.theme_key]
+
+    def _build_strata_sampling_controls(self, parent):
+        panel = ttk.Frame(parent, style="Surface.TFrame")
+        panel.pack(fill=tk.X, pady=(7, 5))
+        panel.grid_columnconfigure((0, 1), weight=1, uniform="strata-sampling")
+        ttk.Label(panel, text="Strata 推理控制", style="SurfaceSection.TLabel").grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 6))
+        effort_label = ttk.Label(panel, text="思考强度\nReasoning Effort", style="Surface.TLabel")
+        effort_label.grid(row=1, column=0, sticky=tk.W)
+        penalty_label = ttk.Label(panel, text="惩罚窗口\nPenalty Last N", style="Surface.TLabel")
+        penalty_label.grid(row=1, column=1, sticky=tk.W, padx=(7, 0))
+        for label in (effort_label, penalty_label):
+            label.grid_configure(sticky=tk.EW)
+            self._wrap_label_to_width(label)
+        effort = ttk.Combobox(panel, textvariable=self.strata_effort_var, values=list(STRATA_EFFORTS), state="readonly", width=1)
+        effort.grid(row=2, column=0, sticky=tk.EW, pady=(3, 0))
+        penalty = ttk.Spinbox(panel, textvariable=self.strata_penalty_window_var, from_=1, to=8192, increment=32, width=1)
+        penalty.grid(row=2, column=1, sticky=tk.EW, padx=(7, 0), pady=(3, 0))
+        for widget in (effort, penalty):
+            widget.bind("<MouseWheel>", self._form_control_mousewheel, add="+")
+        for widget in (effort_label, effort):
+            ToolTip(widget, "独立控制模型是否思考：Off 关闭，Low 轻度，High 深入，XHigh 最高。图片打标建议先 Off 或 Low。\n与“移除思考标签”独立：后者仅清理最终文本。思考会占用输出预算并增加耗时；更高强度不保证更准确。")
+        for widget in (penalty_label, penalty):
+            ToolTip(widget, "重复、频率及出现惩罚考虑的近期 token 数，范围 1–8192，默认 64。\n窗口较大会扩大惩罚范围，可能损伤必要的颜色、衣物、人物等重复词。先用 64；仅在持续复读时试 128–256。三项惩罚均为中性时此项不产生效果。")
+        note = ttk.Label(panel, text="官方预设为 Qwen4 通用基线；稳定标注为工作台建议起点。\n参数影响生成分布，不替代图片识别与结果复核。", style="SurfaceMuted.TLabel", justify=tk.LEFT)
+        note.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=(6, 0))
+        self._wrap_label_to_width(note)
+        self.strata_sampling_frames.append(panel)
 
     def _build_launch_view(self) -> None:
         self._launch_source = None
@@ -6432,7 +6622,7 @@ class CaptionApp:
         runtime_head = self._semantic_heading(
             runtime_panel,
             "⌁",
-            "本地运行组件",
+            "Strata 模型下载与放置",
             "blue",
             "DOWNLOADS & USAGE",
         )
@@ -6440,39 +6630,46 @@ class CaptionApp:
         runtime_host = ttk.Frame(runtime_panel)
         runtime_host.pack(fill=tk.X, pady=(10, 0))
         self.system_runtime_descriptions = []
-        for column in range(2):
-            runtime_host.grid_columnconfigure(column, weight=1, uniform="runtime")
-        runtime_specs = (
-            ("lmstudio", "◉", "yellow"),
-            ("llamacpp", "⌘", "violet"),
-        )
-        for index, (runtime_key, symbol, tone) in enumerate(runtime_specs):
-            info = LOCAL_RUNTIME_PORTALS[runtime_key]
+        runtime_host.grid_columnconfigure(0, weight=1)
+        self.strata_model_download_buttons = []
+        self.strata_model_cards = []
+        for index, (title, tier, size, recommendation) in enumerate(STRATA_MODEL_TIERS):
             card = ttk.Frame(
                 runtime_host, style="SurfaceAlt.TFrame", padding=(12, 10)
             )
             card.grid(
-                row=0,
-                column=index,
+                row=index,
+                column=0,
                 sticky="nsew",
-                padx=(0, 6) if index == 0 else (6, 0),
+                pady=(0, 8),
             )
-            heading = self._semantic_heading(card, symbol, info["title"], tone)
+            self.strata_model_cards.append(card)
+            heading = self._semantic_heading(card, "◈", title, ("blue", "yellow", "violet")[index])
             heading.pack(fill=tk.X)
             description = ttk.Label(
                 card,
-                text=info["description"],
+                text=f"Qwen4-35B-A3B-{tier}.strata  ·  主模型 {size}\n{recommendation}",
                 style="Surface.TLabel",
                 wraplength=420,
                 justify=tk.LEFT,
             )
             description.pack(fill=tk.X, pady=(8, 9))
             self.system_runtime_descriptions.append(description)
-            ttk.Button(
-                card,
-                text=info["button"],
-                command=lambda key=runtime_key: self.open_local_runtime_portal(key),
-            ).pack(anchor=tk.W)
+            links = ttk.Frame(card, style="SurfaceAlt.TFrame")
+            links.pack(fill=tk.X)
+            for text, url in (
+                ("ModelScope", STRATA_MODEL_MS + "/files"),
+                ("Hugging Face", STRATA_MODEL_HF + f"/blob/main/Qwen4-35B-A3B-{tier}.strata"),
+            ):
+                button = ttk.Button(links, text=text, command=lambda url=url: webbrowser.open(url))
+                button.pack(side=tk.LEFT, padx=(0, 8))
+                self.strata_model_download_buttons.append(button)
+        placement = ttk.Label(runtime_panel, text=STRATA_MODEL_PLACEMENT, style="Surface.TLabel", justify=tk.LEFT)
+        placement.pack(fill=tk.X, pady=(7, 8))
+        self._wrap_label_to_width(placement)
+        self.strata_model_placement_label = placement
+        kernel_link = ttk.Button(runtime_panel, text="Strata 内核发布页", command=lambda: self.open_local_runtime_portal("strata"))
+        kernel_link.pack(anchor=tk.W)
         runtime_host.bind(
             "<Configure>",
             lambda event: self._layout_runtime_portals(event.width),
@@ -6542,42 +6739,6 @@ class CaptionApp:
         )
         self.system_auto_update_check.pack(anchor=tk.W, pady=(0, 9))
 
-        self.system_cloud_sources_frame = ttk.Frame(
-            version_panel, style="SurfaceAlt.TFrame", padding=(10, 8)
-        )
-        self.system_cloud_sources_frame.pack(fill=tk.X, pady=(0, 9))
-        ttk.Label(
-            self.system_cloud_sources_frame,
-            text="网盘更新源",
-            style="Section.TLabel",
-        ).pack(anchor=tk.W, pady=(0, 4))
-        self.system_cloud_source_rows: dict[str, dict[str, object]] = {}
-        for source in CLOUD_UPDATE_SOURCES:
-            key = str(source.get("key") or "cloud")
-            label = str(source.get("label") or key)
-            row = ttk.Frame(self.system_cloud_sources_frame)
-            row.pack(fill=tk.X, pady=2)
-            ttk.Label(row, text=label, style="Surface.TLabel", width=10).pack(
-                side=tk.LEFT
-            )
-            status_var = tk.StringVar(value="尚未检查")
-            status_label = ttk.Label(
-                row, textvariable=status_var, style="Muted.TLabel"
-            )
-            status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 8))
-            open_button = ttk.Button(
-                row,
-                text="打开网盘",
-                command=lambda key=key: self._open_cloud_update_source(key),
-            )
-            open_button.pack(side=tk.RIGHT)
-            self.system_cloud_source_rows[key] = {
-                "source": dict(source),
-                "status_var": status_var,
-                "status_label": status_label,
-                "button": open_button,
-            }
-
         self.system_release_notes = scrolledtext.ScrolledText(
             version_panel,
             height=8,
@@ -6626,17 +6787,21 @@ class CaptionApp:
             self.root.overrideredirect(False)
             self.root.wm_attributes("-topmost", False)
             self.root.configure(background=COLORS["bg"])
-            self.root.state("normal")
             configure_windows_taskbar_identity(self.root)
+            if getattr(self, "_main_window_restored", False):
+                return
+            self.root.state("normal")
             geometry = getattr(self, "normal_geometry", None)
             if not geometry:
                 geometry = configure_main_window(self.root)
             self.root.minsize(*getattr(self, "normal_size", _geometry_size(geometry)))
             self.root.geometry(geometry)
+            self._main_window_restored = True
         except tk.TclError:
             pass
 
     def show_launch(self) -> None:
+        self._main_window_restored = False
         self._hide_views()
         self._use_fullscreen_launch_window()
         self.launch_frame.pack(fill=tk.BOTH, expand=True)
@@ -7970,15 +8135,8 @@ class CaptionApp:
     def _set_initial_sash(self) -> None:
         self.sash_after_id = None
         try:
-            self.workspace.grid_columnconfigure(
-                0, minsize=WORKSPACE_LEFT_WIDTH, weight=0
-            )
-            self.workspace.grid_columnconfigure(
-                1, minsize=WORKSPACE_CENTER_WIDTH, weight=1
-            )
-            self.workspace.grid_columnconfigure(
-                2, minsize=WORKSPACE_RIGHT_WIDTH, weight=0
-            )
+            self._workspace_column_sizes = None
+            self._layout_workspace_columns()
         except tk.TclError:
             pass
 
@@ -8000,9 +8158,8 @@ class CaptionApp:
         self.view_mode_var.set(self.settings.get("view_mode", "gallery"))
         self.subject_filter_var.set(self.settings.get("subject_filter", ""))
         self.backend_var.set(self.settings.get("backend", "api"))
-        self.local_runtime_var.set(
-            self.settings.get("local_runtime", "huggingface")
-        )
+        # Keep old path fields in settings, but never reopen a retired UI route.
+        self.local_runtime_var.set("strata")
         if hasattr(self, "local_runtime_label_var"):
             self.local_runtime_label_var.set(
                 LOCAL_RUNTIME_LABELS.get(
@@ -8067,13 +8224,73 @@ class CaptionApp:
         )
 
     def _api_model(self) -> str:
-        if self._provider_key() == DEFAULT_PROVIDER_KEY:
-            return MODELS[self._model_key()].model_id
-        return self.model_label_var.get().strip()
+        try:
+            return resolve_api_model(
+                self._provider_key(), self.model_label_var.get().strip(), self._api_route().key
+            )
+        except ValueError:
+            return ""
+
+    def _api_supported_parameters(self):
+        return supported_api_parameters(self._provider_key(), self._api_model())
+
+    def _api_route(self):
+        key = self._provider_key()
+        return next(
+            (route for route in provider_routes(key) if route.label == self.api_route_label_var.get()),
+            provider_route(key, endpoint=self.custom_endpoint_var.get()),
+        )
+
+    def _api_credential_key(self) -> str:
+        return api_credential_key(self._provider_key(), self._api_route().key)
+
+    def _sync_api_route_controls(self) -> None:
+        key = self._provider_key()
+        routes = provider_routes(key)
+        is_api = self.backend_var.get() == "api"
+        route = self._api_route()
+        for name in ("api_route_tooltip", "single_route_tooltip"):
+            tip = getattr(self, name, None)
+            if tip is not None:
+                tip.text = f"{route.chat_url.removesuffix('/chat/completions')}\n{route.note}".strip()
+        for row_name, box_name in (
+            ("api_route_row", "api_route_box"),
+            ("single_compact_route_row", "single_compact_route_box"),
+        ):
+            row, box = getattr(self, row_name, None), getattr(self, box_name, None)
+            if row is None:
+                continue
+            box.configure(values=[route.label for route in routes], state="readonly" if is_api else tk.DISABLED)
+            if key == "custom":
+                row.pack_forget()
+            elif row.winfo_manager() != "pack":
+                model_box = self.model_box if row_name == "api_route_row" else self.single_compact_model_box
+                row.pack(fill=tk.X, pady=(0, 8), before=model_box.master)
+
+    def _api_route_changed(self, _event=None) -> None:
+        key = self._provider_key()
+        route = self._api_route()
+        old_model = self.model_label_var.get().strip()
+        old_option = next((model for model in MODELS.values() if old_model in {
+            model.label, model.model_id, model.coding_model_id,
+        }), None) if key == DEFAULT_PROVIDER_KEY else None
+        choices = active_model_choices(key, route.key)
+        if key != "custom":
+            self.custom_endpoint_var.set(route.chat_url)
+            self.api_endpoint_by_provider[key] = route.chat_url
+            self.model_box.configure(values=choices, state=tk.NORMAL)
+            if old_option is not None:
+                self.model_label_var.set(old_option.label if old_option.label in choices else choices[0])
+            elif old_model not in choices:
+                self.model_label_var.set(choices[0] if choices else "")
+        self._model_changed()
+        self._sync_api_route_controls()
 
     def _platform_log_summary(self) -> str:
         """Describe the backend that was actually saved, not the dormant API fields."""
         if self.backend_var.get() == "local":
+            if self.local_runtime_var.get() == "strata":
+                return "Strata / " + (Path(self.strata_vars["model_path"].get()).name or "未选择主模型")
             if self.local_runtime_var.get() == "lmstudio":
                 model = self.lmstudio_model_var.get().strip() or "未选择模型"
                 return f"LM Studio / {model}"
@@ -8089,12 +8306,7 @@ class CaptionApp:
         return f"{provider.label} / {model}"
 
     def _default_endpoint(self, provider_key: str) -> str:
-        provider = API_PROVIDERS[provider_key]
-        if provider_key == DEFAULT_PROVIDER_KEY:
-            return MODELS[self._model_key()].chat_url_for()
-        if provider.chat_url:
-            return provider.chat_url
-        return provider.endpoint_suggestions[0] if provider.endpoint_suggestions else ""
+        return provider_routes(provider_key)[0].chat_url
 
     def _endpoint_changed(self, _event=None) -> None:
         endpoint = self.custom_endpoint_var.get().strip()
@@ -8107,18 +8319,28 @@ class CaptionApp:
 
     def _model_changed(self, _event=None) -> None:
         provider_key = self._provider_key()
+        self._refresh_sampling_recommendation()
         if provider_key == DEFAULT_PROVIDER_KEY:
             self.settings["model_key"] = self._model_key()
-            if _event is not None:
-                endpoint = self._default_endpoint(provider_key)
-                self.custom_endpoint_var.set(endpoint)
-                self.api_endpoint_by_provider[provider_key] = endpoint
-            billing = MODELS[self._model_key()].billing_label()
+            self.api_model_by_provider[provider_key] = self.model_label_var.get().strip()
+            billing = self._api_route().label
         else:
             self.api_model_by_provider[provider_key] = self.model_label_var.get().strip()
-            billing = API_PROVIDERS[provider_key].billing
+            billing = self._api_route().label
         if self.backend_var.get() == "api":
             self.billing_var.set(billing)
+            if hasattr(self, "sampling_control_keys"):
+                supported = self._api_supported_parameters()
+                self._set_sampling_control_states(
+                    self.sampling_control_keys, is_local=False, is_lmstudio=False, supported=supported,
+                )
+                self.sampling_support_var.set(
+                    "Kimi K3.1 的采样分布由服务端固定；工作台仅发送输出上限，思考无法关闭。"
+                    if provider_key == "moonshot" and self._api_model().startswith("kimi-k3.1")
+                    else "当前平台发送参数：" + " · ".join(
+                        SAMPLING_FIELD_META[name]["label"] for name in self.sampling_control_keys if name in supported
+                    )
+                )
         self._update_platform_status()
         self._refresh_single_platform_controls()
 
@@ -8126,32 +8348,36 @@ class CaptionApp:
         if self._active_provider_key:
             current_model = self.model_label_var.get().strip()
             current_endpoint = self.custom_endpoint_var.get().strip()
-            if self._active_provider_key != DEFAULT_PROVIDER_KEY and current_model:
+            if current_model:
                 self.api_model_by_provider[self._active_provider_key] = current_model
             if current_endpoint:
                 self.api_endpoint_by_provider[self._active_provider_key] = current_endpoint
         provider_key = self._provider_key()
         provider = API_PROVIDERS[provider_key]
         self._active_provider_key = provider_key
+        route = provider_route(provider_key, endpoint=self.api_endpoint_by_provider.get(provider_key, ""))
+        self.api_route_label_var.set(route.label)
+        choices = active_model_choices(provider_key, route.key)
         if provider_key == DEFAULT_PROVIDER_KEY:
             model = MODELS.get(
                 self.settings.get("model_key"), MODELS[DEFAULT_MODEL_KEY]
             )
             self.model_box.configure(
-                values=[value.label for value in MODELS.values()], state="readonly"
+                values=choices, state=tk.NORMAL
             )
-            self.model_label_var.set(model.label)
+            saved_model = self.api_model_by_provider.get(provider_key, "")
+            if saved_model in {item.label for item in MODELS.values()} and saved_model not in choices:
+                saved_model = ""
+            self.model_label_var.set(saved_model or (model.label if model.label in choices else choices[0]))
         else:
-            model = self.api_model_by_provider.get(provider_key) or provider.default_model
+            model = self.api_model_by_provider.get(provider_key) or (
+                provider.default_model if provider.default_model in choices or not choices else choices[0]
+            )
             self.model_box.configure(
-                values=provider.model_suggestions,
-                state=tk.NORMAL if provider.allows_custom_endpoint else "readonly",
+                values=choices, state=tk.NORMAL,
             )
             self.model_label_var.set(model)
-        endpoint = (
-            self.api_endpoint_by_provider.get(provider_key)
-            or self._default_endpoint(provider_key)
-        )
+        endpoint = self.api_endpoint_by_provider.get(provider_key, "") if provider_key == "custom" else route.chat_url
         self.custom_endpoint_var.set(endpoint)
         if endpoint:
             self.api_endpoint_by_provider[provider_key] = endpoint
@@ -8173,15 +8399,14 @@ class CaptionApp:
                 self.endpoint_row.pack(
                     fill=tk.X,
                     pady=(0, 8),
-                    before=self.local_model_entry.master,
+                    before=(self.local_model_entry.master if self.local_model_entry.master.winfo_manager()
+                            else self.local_runtime_box.master),
                 )
-            if self.endpoint_label.winfo_manager() != "pack":
-                self.endpoint_label.pack(side=tk.LEFT)
-            if self.endpoint_box.winfo_manager() != "pack":
-                self.endpoint_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.endpoint_label.grid()
+            self.endpoint_box.grid()
         else:
-            self.endpoint_label.pack_forget()
-            self.endpoint_box.pack_forget()
+            self.endpoint_label.grid_remove()
+            self.endpoint_box.grid_remove()
             self.endpoint_row.pack_forget()
         self._model_changed()
         supported = [
@@ -8191,7 +8416,7 @@ class CaptionApp:
                 "min_p", "repeat_penalty", "frequency_penalty",
                 "presence_penalty", "seed",
             )
-            if name in provider.supported_parameters
+            if name in self._api_supported_parameters()
         ]
         self.sampling_support_var.set(
             "当前平台发送参数："
@@ -8203,11 +8428,12 @@ class CaptionApp:
             self.sampling_control_keys,
             is_local=is_local,
             is_lmstudio=is_lmstudio,
-            supported=None if is_local else provider.supported_parameters,
+            supported=None if is_local else self._api_supported_parameters(),
         )
         self._refresh_single_platform_controls()
+        self._sync_api_route_controls()
 
-    def _sampling_values(self) -> dict:
+    def _sampling_values(self, *, strict=False) -> dict:
         values = {}
         variables = {
             "max_tokens": self.max_tokens_var,
@@ -8222,9 +8448,18 @@ class CaptionApp:
         }
         for key, variable in variables.items():
             try:
-                values[key] = variable.get()
+                values[key] = variable._tk.globalgetvar(variable._name)
             except tk.TclError:
-                values[key] = DEFAULT_SAMPLING[key]
+                values[key] = "无效数值"
+        is_strata = self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata"
+        supported = None if self.backend_var.get() == "local" else self._api_supported_parameters()
+        try:
+            validate_sampling_input(values, strata=is_strata, keys=supported)
+        except ValueError:
+            if strict:
+                raise
+            # Autosave must not turn an unfinished edit into another value.
+            return normalize_sampling(self.settings.get("sampling"))
         normalized = normalize_sampling(values)
         self._set_sampling_values(normalized)
         return normalized
@@ -8255,7 +8490,13 @@ class CaptionApp:
         )
 
     def save_sampling_settings(self) -> None:
-        self._set_sampling_values(self._sampling_values())
+        try:
+            self._set_sampling_values(self._sampling_values(strict=True))
+            if self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata":
+                self._strata_options()
+        except (ValueError, tk.TclError) as error:
+            messagebox.showerror("采样参数", str(error), parent=self.root)
+            return
         self._save_workspace_settings()
         self.log("采样参数已保存")
         messagebox.showinfo(
@@ -8265,37 +8506,60 @@ class CaptionApp:
         )
 
     def randomize_sampling_seed(self) -> None:
-        self.seed_var.set(str(secrets.randbelow(2_147_483_648)))
-        self._set_sampling_values(self._sampling_values())
+        self.seed_var.set(str(secrets.randbelow(2_147_483_647) + 1))
 
     def apply_sampling_preset(self, _event=None) -> None:
-        values = SAMPLING_PRESETS.get(self.sampling_preset_var.get())
+        is_strata = self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata"
+        name = self.sampling_preset_var.get()
+        values = (STRATA_PRESETS if is_strata else SAMPLING_PRESETS).get(name)
         if values is not None:
+            if is_strata:
+                self.strata_effort_var.set(STRATA_EFFORT_LABELS["high" if name == "Qwen4 官方 · 开思考" else "off"])
+            elif self.backend_var.get() == "api":
+                supported = self._api_supported_parameters()
+                if name == "稳定标注":
+                    values = API_CAPTION_START
+                values = {**self._sampling_values(), **{key: value for key, value in values.items() if key in supported}}
             self._set_sampling_values(values)
+
+    def _refresh_sampling_recommendation(self):
+        if not hasattr(self, "sampling_recommendation_var"):
+            return
+        if self.backend_var.get() == "local":
+            text = "Strata 起点：输出 1600 · T 0.2 · P 0.9 · K 40。\n选择“稳定标注”应用；官方预设单独列出，思考可独立调整。"
+        else:
+            provider = API_PROVIDERS[self._provider_key()]
+            supported = self._api_supported_parameters()
+            if supported == frozenset({"max_tokens"}):
+                text = f"{provider.label}：当前模型由服务端固定采样分布。\n仅可调整输出上限，建议先 1600；其余参数不发送。"
+            else:
+                shown = [f"{short} {API_CAPTION_START[key]:g}" for key, short in (
+                    ("max_tokens", "输出"), ("temperature", "T"), ("top_p", "P"), ("top_k", "K")) if key in supported]
+                text = f"{provider.label} 起点：" + " · ".join(shown) + "。\n选择“稳定标注”仅应用可用项；灰色项不发送，模型官方建议优先。"
+            if provider.key == "custom":
+                text += "\n自定义服务的实际支持项以其文档为准；不自动丢弃报错参数。"
+        self.sampling_recommendation_var.set(text)
 
     def reset_sampling(self) -> None:
         self.sampling_preset_var.set("平衡反推")
-        self._set_sampling_values(DEFAULT_SAMPLING)
+        values = dict(STRATA_PRESETS["平衡反推"] if self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata" else DEFAULT_SAMPLING)
+        self._set_sampling_values(values)
 
     @staticmethod
-    def _sampling_log_summary(sampling: dict[str, Any]) -> str:
+    def _sampling_log_summary(sampling: dict[str, Any], supported=None) -> str:
         """Return one compact, auditable line for a non-LM sampling snapshot."""
-        seed = sampling.get("seed")
-        return (
-            f"采样：max_tokens {sampling['max_tokens']} / "
-            f"temperature {sampling['temperature']:.2f} / "
-            f"top_p {sampling['top_p']:.2f} / top_k {sampling['top_k']} / "
-            f"min_p {sampling['min_p']:.2f} / "
-            f"重复惩罚 {sampling['repeat_penalty']:.2f} / "
-            f"频率惩罚 {sampling['frequency_penalty']:.2f} / "
-            f"存在惩罚 {sampling['presence_penalty']:.2f} / "
-            f"seed {seed if seed is not None else '随机'}"
+        return "请求采样：" + " / ".join(
+            f"{key} {value if value is not None else '随机'}"
+            for key, value in sampling.items() if supported is None or key in supported
         )
 
     def _update_platform_status(self) -> None:
         mode = "视频反推" if self.media_mode_var.get() == "video" else "图像打标"
         if self.backend_var.get() == "local":
-            if self.local_runtime_var.get() == "lmstudio":
+            if self.local_runtime_var.get() == "strata":
+                platform = "Strata · " + (Path(self.strata_vars["model_path"].get()).name or "未选择主模型")
+                footer_platform = "◉  Strata"
+            elif self.local_runtime_var.get() == "lmstudio":
                 model = self.lmstudio_model_var.get().strip() or "未选择模型"
                 platform = f"LM Studio · {model}"
                 footer_platform = "◉  LM Studio"
@@ -8315,6 +8579,21 @@ class CaptionApp:
             footer_platform = f"◉  {provider.label}"
         self.platform_status_var.set(f"{mode}  |  {platform}")
         self.footer_platform_var.set(footer_platform)
+        if self.backend_var.get() == "local":
+            runtime = LOCAL_RUNTIME_LABELS.get(self.local_runtime_var.get(), "本地模型")
+            note = f"点击「完整设置」配置 {runtime} 的模型与连接参数。"
+        else:
+            has_key = bool(self.settings_store.get_api_key(self._api_credential_key()))
+            note = (
+                "API Key 已保存；可在「完整设置」中测试连接。"
+                if has_key else "尚未配置 API Key；请先在「完整设置」中填写并测试连接。"
+            )
+            if self._provider_key() == "custom":
+                note = "在「完整设置」中填写 Base URL、模型 ID 和 API Key（可选）。"
+            else:
+                route = self._api_route()
+                note += f"\n当前接口：{route.label}（悬停接口类型查看 URL）"
+        self.platform_setup_note_var.set(note)
         self._update_single_settings_summary()
 
     @staticmethod
@@ -8438,16 +8717,16 @@ class CaptionApp:
         is_huggingface = self.local_runtime_var.get() == "huggingface"
         is_lmstudio = is_local and self.local_runtime_var.get() == "lmstudio"
         is_llamacpp = is_local and self.local_runtime_var.get() == "llamacpp"
+        if not (is_local and self.local_runtime_var.get() == "strata"):
+            for controls in (self.sampling_control_keys, getattr(self, "single_sampling_control_keys", {})):
+                if "top_k" in controls:
+                    controls["top_k"].configure(from_=0, to=500)
         self.provider_box.configure(state=tk.DISABLED if is_local else "readonly")
         if is_local:
             self.model_box.configure(state=tk.DISABLED)
         else:
             self.model_box.configure(
-                state=(
-                    tk.NORMAL
-                    if API_PROVIDERS[self._provider_key()].allows_custom_endpoint
-                    else "readonly"
-                )
+                state=tk.NORMAL
             )
         self.concurrency_box.configure(state=tk.NORMAL)
         self.local_model_entry.configure(
@@ -8475,15 +8754,14 @@ class CaptionApp:
                 self.endpoint_row.pack(
                     fill=tk.X,
                     pady=(0, 8),
-                    before=self.local_model_entry.master,
+                    before=(self.local_model_entry.master if self.local_model_entry.master.winfo_manager()
+                            else self.local_runtime_box.master),
                 )
-            if self.endpoint_label.winfo_manager() != "pack":
-                self.endpoint_label.pack(side=tk.LEFT)
-            if self.endpoint_box.winfo_manager() != "pack":
-                self.endpoint_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.endpoint_label.grid()
+            self.endpoint_box.grid()
         else:
-            self.endpoint_label.pack_forget()
-            self.endpoint_box.pack_forget()
+            self.endpoint_label.grid_remove()
+            self.endpoint_box.grid_remove()
             self.endpoint_row.pack_forget()
         if is_local:
             self.billing_var.set("本地 / 不计费")
@@ -8499,7 +8777,7 @@ class CaptionApp:
             self.sampling_control_keys,
             is_local=is_local,
             is_lmstudio=is_lmstudio,
-            supported=None if is_local else provider.supported_parameters,
+            supported=None if is_local else self._api_supported_parameters(),
         )
         if is_lmstudio:
             self.sampling_support_var.set(
@@ -8510,6 +8788,13 @@ class CaptionApp:
             self.sampling_support_var.set(
                 "llama.cpp 使用工作台采样参数；模型由本机 llama-server 运行"
             )
+        elif is_local and self.local_runtime_var.get() == "strata":
+            self.sampling_support_var.set("Strata 使用工作台采样；Top K 1–64，Seed 留空为随机；视觉能力在加载时确认")
+            if self.top_k_var.get() == 0:
+                self.top_k_var.set(40)
+            for controls in (self.sampling_control_keys, getattr(self, "single_sampling_control_keys", {})):
+                if "top_k" in controls:
+                    controls["top_k"].configure(from_=1, to=64)
         elif is_local:
             self.sampling_support_var.set(
                 "Hugging Face 本地模式使用工作台采样参数"
@@ -8523,7 +8808,7 @@ class CaptionApp:
                     "min_p", "repeat_penalty", "frequency_penalty",
                     "presence_penalty", "seed",
                 )
-                if name in provider.supported_parameters
+                if name in self._api_supported_parameters()
             ]
             self.sampling_support_var.set(
                 "当前平台发送参数："
@@ -8531,6 +8816,235 @@ class CaptionApp:
             )
         self._update_platform_status()
         self._refresh_single_platform_controls()
+        self._sync_api_route_controls()
+        self._refresh_strata_panels()
+        is_strata = is_local and self.local_runtime_var.get() == "strata"
+        for panel in self.strata_sampling_frames:
+            panel.pack(fill=tk.X, pady=(7, 5), before=panel.qianyi_next_widget) if is_strata else panel.pack_forget()
+        choices = list(STRATA_PRESETS if is_strata else SAMPLING_PRESETS)
+        for box in (self.sampling_preset_box, self.single_sampling_preset_box):
+            box.configure(values=choices)
+        if self.sampling_preset_var.get() not in choices:
+            self.sampling_preset_var.set("平衡反推")
+        self._refresh_sampling_recommendation()
+
+    def _strata_options(self, *, strict=True) -> dict:
+        try:
+            return self._validated_strata_options()
+        except (ValueError, TypeError, tk.TclError):
+            if strict:
+                raise
+            return {**normalize_strata_options(self.settings.get("strata_options")), "enable_mtp": bool(self.enable_mtp_var.get())}
+
+    def _validated_strata_options(self) -> dict:
+        values = {key: variable.get().strip() for key, variable in self.strata_vars.items()}
+        values["context_length"] = int(self.strata_context_var.get())
+        if not 4096 <= values["context_length"] <= 131072:
+            raise ValueError("Strata 上下文长度应为 4096–131072，8 GB 显卡建议先用 8192")
+        values["enable_mtp"] = bool(self.enable_mtp_var.get())
+        values["reasoning_effort"] = STRATA_EFFORTS.get(self.strata_effort_var.get(), "off")
+        raw_window = self.strata_penalty_window_var._tk.globalgetvar(self.strata_penalty_window_var._name)
+        try:
+            window = int(raw_window)
+            valid_window = float(raw_window) == window and 1 <= window <= 8192
+        except (ValueError, TypeError, OverflowError):
+            valid_window = False
+        if not valid_window:
+            raise ValueError("Strata 惩罚窗口应为 1–8192 的整数")
+        values["penalty_last_n"] = window
+        return values
+
+    def _choose_strata_model(self, parent=None) -> None:
+        selected = filedialog.askopenfilename(
+            title="选择 Qwen4 主模型（不要选择 Vision 或 MTP）",
+            filetypes=[("Strata 主模型", "*.strata")], parent=parent or self.root,
+            initialdir=str(Path(self.strata_vars["model_path"].get()).parent) if self.strata_vars["model_path"].get() else None,
+        )
+        if not selected:
+            return
+        try:
+            options = discover_qwen4_files(selected)
+            validate_qwen4_files(options)
+        except (ValueError, OSError) as error:
+            messagebox.showerror("模型组件不完整", str(error), parent=parent or self.root)
+            return
+        for key, value in options.items():
+            self.strata_vars[key].set(value)
+        self.strata_status_var.set("已匹配主模型、视觉塔、PLE 和分词器；可加载模型")
+        self._update_platform_status()
+
+    def _build_strata_panel(self, parent) -> None:
+        panel = ttk.Frame(parent, style="Surface.TFrame")
+        ttk.Label(panel, text="Qwen4 主模型", style="Surface.TLabel").pack(anchor=tk.W)
+        entry = ttk.Entry(panel, textvariable=self.strata_vars["model_path"], state="readonly", width=1)
+        entry.pack(fill=tk.X, pady=(5, 7))
+        row = ttk.Frame(panel, style="Surface.TFrame")
+        row.pack(fill=tk.X)
+        row.grid_columnconfigure((0, 1), weight=1, uniform="strata-actions")
+        choose = ttk.Button(row, text="选择模型", command=self._choose_strata_model)
+        choose.grid(row=0, column=0, sticky=tk.EW, padx=(0, 4))
+        configure = ttk.Button(row, text="配套设置", command=self.open_strata_config)
+        configure.grid(row=0, column=1, sticky=tk.EW, padx=(4, 0))
+        prepare = ttk.Button(row, text="准备 / 更新内核", command=lambda: self._strata_action("install"))
+        prepare.grid(row=1, column=0, sticky=tk.EW, padx=(0, 4), pady=(7, 0))
+        load = ttk.Button(row, text="加载模型", command=lambda: self._strata_action("toggle"))
+        load.grid(row=1, column=1, sticky=tk.EW, padx=(4, 0), pady=(7, 0))
+        label = ttk.Label(panel, textvariable=self.strata_status_var, style="SurfaceMuted.TLabel", justify=tk.LEFT)
+        label.pack(fill=tk.X, pady=(7, 0))
+        self._wrap_label_to_width(label)
+        self.strata_panels.append(panel)
+        self.strata_load_buttons.append(load)
+        self.strata_action_buttons.extend((choose, configure, prepare, load))
+
+    def _refresh_strata_panels(self) -> None:
+        visible = self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata"
+        for panel in self.strata_panels:
+            if visible:
+                panel.pack(fill=tk.X, pady=(9, 0))
+            else:
+                panel.pack_forget()
+        for entry, runtime_box in (
+            (getattr(self, "local_model_entry", None), getattr(self, "local_runtime_box", None)),
+            (getattr(self, "single_compact_local_model_entry", None), getattr(self, "single_compact_runtime_box", None)),
+        ):
+            if entry is not None and runtime_box is not None:
+                if self.local_runtime_var.get() != "huggingface":
+                    entry.master.pack_forget()
+                elif not entry.master.winfo_manager():
+                    entry.master.pack(fill=tk.X, pady=(0, 2), before=runtime_box.master)
+        for button in self.strata_load_buttons:
+            button.configure(text="卸载模型" if self.strata_runtime.loaded else "加载模型")
+        running = bool(self.runner and self.runner.running)
+        for button in self.strata_action_buttons:
+            if button.winfo_exists():
+                button.configure(state=tk.DISABLED if self.strata_busy or running else tk.NORMAL)
+
+    def _strata_action(self, action: str) -> None:
+        if self.strata_busy or (self.runner and self.runner.running):
+            return
+        try:
+            options = self._strata_options()
+            if action != "install" and not self.strata_runtime.loaded:
+                validate_qwen4_files(options)
+        except (ValueError, OSError, tk.TclError) as error:
+            messagebox.showerror("Strata 配置", str(error), parent=self.root)
+            return
+        self.strata_busy = True
+        self.strata_token = CancellationToken()
+        self._refresh_strata_panels()
+        token = self.strata_token
+        def progress(detail):
+            self._post_event("strata_action_progress", {"detail": detail})
+        def worker():
+            try:
+                if action == "install":
+                    if self.strata_runtime.loaded:
+                        raise ValueError("请先卸载模型，再更新内核")
+                    layout = install_latest_runtime(options["runtime_dir"], progress=progress, check=token.check)
+                    detail = f"Strata {layout['release']} 运行库已就绪"
+                elif self.strata_runtime.loaded:
+                    self.strata_runtime.close()
+                    detail = "模型已卸载，显存与内存已释放"
+                else:
+                    self.strata_runtime.start(options, token, progress)
+                    detail = "Strata 视觉模型已加载，后续反推复用当前模型"
+                self._post_event("strata_action_done", {"detail": detail, "ok": True})
+            except Exception as error:
+                self._post_event("strata_action_done", {"detail": str(error), "ok": False})
+        threading.Thread(target=worker, daemon=True, name="strata-runtime-action").start()
+
+    def open_strata_config(self, parent=None):
+        dialog = tk.Toplevel(parent or self.root)
+        dialog.title("Strata · Qwen4 视觉设置")
+        dialog.transient(parent or self.root)
+        footer = ttk.Frame(dialog, padding=(16, 12), style="Surface.TFrame")
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        host = ttk.Frame(dialog, style="Surface.TFrame")
+        host.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(host, background=COLORS["surface"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(host, orient=tk.VERTICAL, command=canvas.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body = ttk.Frame(canvas, padding=16, style="Surface.TFrame")
+        window_id = canvas.create_window((0, 0), window=body, anchor=tk.NW)
+        body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+        def scroll(event):
+            widget = event.widget
+            if isinstance(widget, (ttk.Combobox, ttk.Entry)):
+                return "break" if isinstance(widget, ttk.Combobox) else None
+            if event.delta:
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+        dialog.bind("<MouseWheel>", scroll)
+        body.grid_columnconfigure(1, weight=1)
+        draft = {key: tk.StringVar(value=variable.get()) for key, variable in self.strata_vars.items()}
+        context = tk.StringVar(value=str(self.strata_context_var.get()))
+        labels = (("model_path", "Qwen4 主模型"), ("vision_path", "视觉塔"), ("ple_path", "PLE 表"),
+                  ("mtp_path", "MTP 文件"), ("tokenizer_path", "分词器目录"), ("runtime_dir", "内核目录（可留空）"))
+        def browse(key):
+            if key in {"tokenizer_path", "runtime_dir"}:
+                selected = filedialog.askdirectory(parent=dialog)
+            else:
+                selected = filedialog.askopenfilename(parent=dialog, filetypes=[("模型文件", "*.strata *.gguf")])
+            if selected:
+                if key == "model_path":
+                    for name, value in discover_qwen4_files(selected).items():
+                        draft[name].set(value)
+                else:
+                    draft[key].set(selected)
+        for row, (key, label) in enumerate(labels):
+            ttk.Label(body, text=label, style="Surface.TLabel").grid(row=row, column=0, sticky=tk.W, pady=6)
+            ttk.Entry(body, textvariable=draft[key], width=40).grid(row=row, column=1, sticky=tk.EW, padx=10, pady=6)
+            ttk.Button(body, text="选择", command=lambda key=key: browse(key)).grid(row=row, column=2, pady=6)
+        ttk.Label(body, text="上下文长度", style="Surface.TLabel").grid(row=6, column=0, sticky=tk.W, pady=6)
+        box = ttk.Combobox(body, textvariable=context, values=(4096, 8192, 16384, 32768, 65536, 131072), width=12)
+        box.grid(row=6, column=1, sticky=tk.W, padx=10, pady=6)
+        box.bind("<MouseWheel>", self._form_control_mousewheel)
+        note = ttk.Label(body, text="8 GB 显卡建议先用 8192。视觉塔必须启用；加载时会核对实际图片能力。\n思考强度、惩罚窗口及采样参数在工作区采样设置中调整，随每次请求传入。", style="SurfaceMuted.TLabel", justify=tk.LEFT, wraplength=610)
+        note.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(12, 8))
+        draft_mtp = tk.BooleanVar(value=self.enable_mtp_var.get())
+        draft_thinking = tk.BooleanVar(value=self.remove_thinking_tags_var.get())
+        switches = ttk.Frame(body, style="Surface.TFrame")
+        switches.grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=6)
+        mtp = SlideSwitch(switches, "启用 MTP", draft_mtp)
+        mtp.pack(side=tk.LEFT, padx=(0, 22))
+        thinking = SlideSwitch(switches, "移除思考标签", draft_thinking)
+        thinking.pack(side=tk.LEFT)
+        ToolTip(mtp.label, "启用配套 MTP 推测解码；需要 MTP.strata。8 GB 显卡建议先关闭，实测后再开启。")
+        ToolTip(thinking.label, "仅移除最终结果中的思考段；Strata 是否思考由采样区的思考强度独立控制。")
+        def save():
+            try:
+                options = {key: variable.get().strip() for key, variable in draft.items()}
+                options["context_length"] = int(context.get())
+                if not 4096 <= options["context_length"] <= 131072:
+                    raise ValueError("上下文长度应为 4096–131072")
+                validate_qwen4_files(options)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Strata 配置", str(error), parent=dialog)
+                return
+            for key, variable in self.strata_vars.items():
+                variable.set(options[key])
+            self.strata_context_var.set(options["context_length"])
+            self.enable_mtp_var.set(draft_mtp.get())
+            self.remove_thinking_tags_var.set(draft_thinking.get())
+            self._save_workspace_settings()
+            self.strata_status_var.set("Strata 配套参数已保存")
+            self._update_platform_status()
+            dialog.destroy()
+        save_button = ttk.Button(footer, text="保存设置", command=save, style="Primary.TButton")
+        save_button.pack(side=tk.RIGHT)
+        ttk.Button(footer, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=8)
+        dialog.qianyi_strata_vars = draft
+        dialog.qianyi_strata_body = body
+        dialog.qianyi_strata_canvas = canvas
+        dialog.qianyi_strata_save_button = save_button
+        dialog.geometry(f"780x{min(640, self.root.winfo_screenheight() - 100)}")
+        center_dialog(dialog, parent or self.root)
+        self._adaptive_typography(force=True)
+        dialog.grab_set()
+        return dialog
 
     def browse_local_model(self) -> None:
         selected = filedialog.askdirectory(
@@ -8556,6 +9070,7 @@ class CaptionApp:
         except tk.TclError:
             return
         self._update_system_prompt_metrics()
+        self._update_single_settings_summary()
 
     def _set_system_prompt(self, value: str) -> None:
         self.system_prompt_text.delete("1.0", tk.END)
@@ -8565,6 +9080,7 @@ class CaptionApp:
         self.system_prompt_text.yview_moveto(0.0)
         self.system_prompt_text.edit_modified(False)
         self._update_system_prompt_metrics()
+        self._update_single_settings_summary()
 
     def _raw_prompt(self) -> str:
         """Return the exact user-entered prompt before runtime constraints."""
@@ -8583,6 +9099,108 @@ class CaptionApp:
             FOCUS_OPTIONS.get(self.focus_label_var.get(), "subject"),
             self.output_language_var.get(),
         )
+
+    def open_prompt_editor(self) -> tk.Toplevel:
+        """Edit the shared prompt without leaving the single-task workspace."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("标注要求")
+        dialog.transient(self.root)
+        dialog.geometry(
+            f"{min(820, self.root.winfo_screenwidth() - 80)}x"
+            f"{min(820, self.root.winfo_screenheight() - 100)}"
+        )
+        dialog.minsize(620, 500)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        self._semantic_heading(
+            body, "⌁", "标注要求", "violet",
+            "图片、视频和单次反推共用这份设置；保存后用于后续任务。",
+        ).pack(fill=tk.X, pady=(0, 12))
+        form = ttk.Frame(body)
+        form.pack(fill=tk.X, pady=(0, 10))
+        form.grid_columnconfigure((0, 1), weight=1, uniform="prompt-options")
+        formats = {"自然语言": "natural", "词组标签": "phrases"}
+        languages = {"中文": "zh", "English": "en"}
+        format_var = tk.StringVar(value=next(key for key, value in formats.items() if value == self.caption_style_var.get()))
+        language_var = tk.StringVar(value=next(key for key, value in languages.items() if value == self.output_language_var.get()))
+        focus_var = tk.StringVar(value=self.focus_label_var.get())
+        prompt_format_box = None
+        prompt_language_box = None
+        for column, (label, variable, values) in enumerate((
+            ("输出格式", format_var, list(formats)),
+            ("输出语言", language_var, list(languages)),
+        )):
+            ttk.Label(form, text=label).grid(row=0, column=column, sticky=tk.W)
+            box = ttk.Combobox(form, textvariable=variable, values=values, state="readonly", width=1)
+            box.grid(
+                row=1, column=column, sticky=tk.EW, padx=(0, 6) if not column else (6, 0), pady=(4, 8)
+            )
+            if column == 0:
+                prompt_format_box = box
+            else:
+                prompt_language_box = box
+        ttk.Label(form, text="训练侧重点").grid(row=2, column=0, sticky=tk.W)
+        prompt_focus_box = ttk.Combobox(form, textvariable=focus_var, values=list(FOCUS_OPTIONS), state="readonly", width=1)
+        prompt_focus_box.grid(
+            row=3, column=0, columnspan=2, sticky=tk.EW, pady=(4, 0)
+        )
+        actions = ttk.Frame(body)
+        actions.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        tabs = ttk.Notebook(body)
+        tabs.pack(fill=tk.BOTH, expand=True)
+        editors = []
+        for title, source in (("系统提示词", self.system_prompt_text), ("补充要求", self.user_prompt_text)):
+            page = ttk.Frame(tabs, padding=8)
+            tabs.add(page, text=title)
+            editor = scrolledtext.ScrolledText(page, wrap=tk.WORD, font=(UI_FONT, UI_TEXT_SIZE), width=1, height=8)
+            editor.pack(fill=tk.BOTH, expand=True)
+            editor.insert("1.0", source.get("1.0", "end-1c"))
+            self._style_text(editor)
+            editors.append(editor)
+
+        def import_template() -> None:
+            selected = filedialog.askopenfilename(
+                title="导入反推提示词模板", parent=dialog,
+                filetypes=[("提示词文本", "*.txt *.md"), ("所有文件", "*.*")],
+            )
+            if selected:
+                try:
+                    value = Path(selected).read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeError) as error:
+                    messagebox.showerror("导入失败", str(error), parent=dialog)
+                    return
+                editors[0].delete("1.0", tk.END)
+                editors[0].insert("1.0", value)
+                tabs.select(0)
+
+        def save() -> None:
+            prompt = editors[0].get("1.0", "end-1c").strip()
+            if not prompt:
+                messagebox.showwarning("标注要求", "请填写或导入系统提示词。", parent=dialog)
+                return
+            self._set_system_prompt(prompt)
+            self.user_prompt_text.delete("1.0", tk.END)
+            self.user_prompt_text.insert("1.0", editors[1].get("1.0", "end-1c"))
+            self.caption_style_var.set(formats[format_var.get()])
+            self.output_language_var.set(languages[language_var.get()])
+            self.focus_label_var.set(focus_var.get())
+            self._save_workspace_settings()
+            self._update_single_settings_summary()
+            self.single_status_var.set("● 标注要求已保存")
+            dialog.destroy()
+
+        ttk.Button(actions, text="导入模板", command=import_template).pack(side=tk.LEFT)
+        save_button = ttk.Button(actions, text="保存标注要求", style="Primary.TButton", command=save)
+        save_button.pack(side=tk.RIGHT)
+        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+        dialog.qianyi_prompt_text = editors[0]
+        dialog.qianyi_user_text = editors[1]
+        dialog.qianyi_format_box = prompt_format_box
+        dialog.qianyi_language_box = prompt_language_box
+        dialog.qianyi_focus_box = prompt_focus_box
+        dialog.qianyi_save_button = save_button
+        center_dialog(dialog, self.root)
+        return dialog
 
     def show_prompt_preview(self) -> None:
         """Display a read-only preview of the final prompt sent to the model."""
@@ -8693,7 +9311,9 @@ class CaptionApp:
         if not hasattr(self, "single_platform_summary_var"):
             return
         if self.backend_var.get() == "local":
-            if self.local_runtime_var.get() == "lmstudio":
+            if self.local_runtime_var.get() == "strata":
+                platform = "Strata · " + (Path(self.strata_vars["model_path"].get()).name or "未选择主模型")
+            elif self.local_runtime_var.get() == "lmstudio":
                 model = self.lmstudio_model_var.get().strip() or "未选择模型"
                 platform = f"LM Studio · {model}"
             elif self.local_runtime_var.get() == "llamacpp":
@@ -8710,7 +9330,11 @@ class CaptionApp:
         style = "词组标签" if self.caption_style_var.get() == "phrases" else "自然语言"
         thinking = "移除思考标签" if self.remove_thinking_tags_var.get() else "保留思考标签"
         self.single_platform_summary_var.set(platform)
-        self.single_prompt_summary_var.set(preset)
+        prompt_length = len(self.system_prompt_text.get("1.0", "end-1c").strip())
+        self.single_prompt_summary_var.set(
+            f"{preset} · {prompt_length:,} 字符\n{language} · {style}"
+            if prompt_length else "尚未配置提示词，请先编辑标注要求。"
+        )
         self.single_language_summary_var.set(f"{language} · {style} · {thinking}")
 
     def _restore_single_controls(self, assume_idle: bool = False) -> None:
@@ -8861,6 +9485,11 @@ class CaptionApp:
         result = widget.get("1.0", "end-1c").strip()
         if not result:
             self.single_status_var.set("● 暂无可保存的反推结果")
+            return
+        try:
+            validate_caption_result(result)
+        except CaptionRefusedError:
+            self.single_status_var.set("● 当前为模型拒绝详情，不能保存为标注 TXT")
             return
         source = self.single_task_path or self.single_image_path or self.single_media_path
         initialfile = f"{source.stem if source else '单次反推结果'}.txt"
@@ -9651,13 +10280,27 @@ class CaptionApp:
         self.settings_store.save(self.settings)
 
     def open_platform_config(self) -> tk.Toplevel:
+        if self.backend_var.get() == "local" and self.local_runtime_var.get() == "strata":
+            return self.open_strata_config()
         self._set_nav_active("platform")
         dialog = tk.Toplevel(self.root)
         dialog.title("平台设置")
         dialog.transient(self.root)
-        dialog.resizable(False, True)
-        frame = ttk.Frame(dialog, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
+        dialog.resizable(True, True)
+        footer = ttk.Frame(dialog, padding=(20, 12))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        scroll_host = ttk.Frame(dialog)
+        scroll_host.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(scroll_host, background=COLORS["bg"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_host, orient=tk.VERTICAL, command=canvas.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        frame = ttk.Frame(canvas, padding=20)
+        window_id = canvas.create_window((0, 0), window=frame, anchor=tk.NW)
+        frame.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+        dialog.qianyi_settings_canvas = canvas
 
         settings_heading = self._semantic_heading(
             frame, "☷", "平台设置", "blue", "运行后端、模型平台与安全凭据"
@@ -9735,13 +10378,21 @@ class CaptionApp:
             backend_frame,
             textvariable=local_runtime_label_var,
             state="readonly",
-            values=list(LOCAL_RUNTIME_OPTIONS),
+            values=LOCAL_RUNTIME_CHOICES,
             width=42,
         )
         local_runtime_box.grid(
             row=1, column=1, columnspan=2, sticky=tk.EW,
             padx=(12, 0), pady=(11, 0),
         )
+
+        strata_frame = ttk.Frame(backend_frame)
+        strata_frame.grid(row=2, column=0, columnspan=3, sticky=tk.EW, pady=(11, 0))
+        strata_note = ttk.Label(strata_frame, text="Strata Qwen4：选择主模型，并配置配套视觉塔、PLE 和分词器。",
+                                style="SurfaceMuted.TLabel", wraplength=550)
+        strata_note.pack(fill=tk.X)
+        ttk.Button(strata_frame, text="配置 Strata 视觉模型", command=lambda: self.open_strata_config(dialog)).pack(anchor=tk.W, pady=(7, 0))
+        self._wrap_label_to_width(strata_note)
 
         local_model_label = ttk.Label(
             backend_frame, text="本地模型目录", style="Surface.TLabel"
@@ -10156,25 +10807,32 @@ class CaptionApp:
 
         ttk.Label(
             api_frame, text="模型", style="Surface.TLabel"
-        ).grid(row=1, column=0, sticky=tk.W, pady=(12, 0))
+        ).grid(row=2, column=0, sticky=tk.W, pady=(12, 0))
         model_var = tk.StringVar()
         model_box = ttk.Combobox(
             api_frame, textvariable=model_var, state="readonly", width=44
         )
         model_box.grid(
-            row=1, column=1, columnspan=2, sticky=tk.EW, padx=(12, 0), pady=(12, 0)
+            row=2, column=1, columnspan=2, sticky=tk.EW, padx=(12, 0), pady=(12, 0)
         )
+
+        api_route_label = ttk.Label(api_frame, text="接口类型", style="Surface.TLabel")
+        api_route_label.grid(row=1, column=0, sticky=tk.W, pady=(12, 0))
+        api_route_var = tk.StringVar()
+        api_route_box = ttk.Combobox(api_frame, textvariable=api_route_var, state="readonly", width=1)
+        api_route_box.grid(row=1, column=1, columnspan=2, sticky=tk.EW, padx=(12, 0), pady=(12, 0))
+        dialog_route_tooltip = ToolTip(api_route_box, "")
 
         route_label = ttk.Label(
             api_frame, text="Base URL", style="Surface.TLabel"
         )
-        route_label.grid(row=2, column=0, sticky=tk.W, pady=(12, 0))
+        route_label.grid(row=3, column=0, sticky=tk.W, pady=(12, 0))
         route_var = tk.StringVar()
         route_box = ttk.Combobox(
             api_frame, textvariable=route_var, state="readonly", width=44
         )
         route_box.grid(
-            row=2, column=1, columnspan=2, sticky=tk.EW, padx=(12, 0), pady=(12, 0)
+            row=3, column=1, columnspan=2, sticky=tk.EW, padx=(12, 0), pady=(12, 0)
         )
         route_note_var = tk.StringVar()
         route_note_label = ttk.Label(
@@ -10185,30 +10843,30 @@ class CaptionApp:
             justify=tk.LEFT,
         )
         route_note_label.grid(
-            row=3, column=1, columnspan=2, sticky=tk.W, padx=(12, 0), pady=(6, 0)
+            row=4, column=1, columnspan=2, sticky=tk.W, padx=(12, 0), pady=(6, 0)
         )
 
         ttk.Separator(api_frame).grid(
-            row=4, column=0, columnspan=3, sticky=tk.EW, pady=16
+            row=5, column=0, columnspan=3, sticky=tk.EW, pady=16
         )
         ttk.Label(
             api_frame, text="API Key", style="Surface.TLabel"
-        ).grid(row=5, column=0, sticky=tk.W)
+        ).grid(row=6, column=0, sticky=tk.W)
         api_key_var = tk.StringVar()
         entry = ttk.Entry(api_frame, textvariable=api_key_var, width=38, show="•")
         entry.grid(
-            row=5, column=1, padx=(12, 8), sticky=tk.EW
+            row=6, column=1, padx=(12, 8), sticky=tk.EW
         )
+        connection_actions = ttk.Frame(api_frame, style="Surface.TFrame")
+        connection_actions.grid(row=6, column=2, sticky=tk.E)
         connection_test_button = ttk.Button(
-            api_frame,
+            connection_actions,
             text="测试连接",
             image=self.provider_icons.get("connection", ""),
             compound=tk.LEFT,
             width=15,
         )
-        connection_actions = ttk.Frame(api_frame, style="Surface.TFrame")
-        connection_actions.grid(row=5, column=2, sticky=tk.E)
-        connection_test_button.pack(in_=connection_actions, side=tk.LEFT)
+        connection_test_button.pack(side=tk.LEFT)
         diagnose_button = ttk.Button(
             connection_actions,
             text="运行诊断",
@@ -10220,7 +10878,7 @@ class CaptionApp:
         ttk.Label(
             api_frame, textvariable=stored_var, style="SurfaceMuted.TLabel"
         ).grid(
-            row=6, column=1, sticky=tk.W, padx=(12, 0), pady=(6, 0)
+            row=7, column=1, sticky=tk.W, padx=(12, 0), pady=(6, 0)
         )
         connection_state_var = tk.StringVar(value="●  尚未测试")
         connection_state_label = ttk.Label(
@@ -10228,13 +10886,14 @@ class CaptionApp:
             textvariable=connection_state_var,
             style="Muted.TLabel",
         )
-        connection_state_label.grid(row=6, column=2, sticky=tk.E, pady=(6, 0))
+        connection_state_label.grid(row=7, column=2, sticky=tk.E, pady=(6, 0))
         frame.grid_columnconfigure(1, weight=1)
 
         dialog.qianyi_provider_button = provider_button
         dialog.qianyi_provider_menu = provider_menu
         dialog.qianyi_provider_keys = PUBLIC_PROVIDER_KEYS
         dialog.qianyi_model_box = model_box
+        dialog.qianyi_api_route_box = api_route_box
         dialog.qianyi_route_label = route_label
         dialog.qianyi_route_box = route_box
         dialog.qianyi_route_note_var = route_note_var
@@ -10260,11 +10919,10 @@ class CaptionApp:
         dialog.qianyi_thinking_switch = thinking_switch
 
         selected_models = dict(self.api_model_by_provider)
-        selected_models[DEFAULT_PROVIDER_KEY] = MODELS[
+        selected_models.setdefault(DEFAULT_PROVIDER_KEY, MODELS[
             self.settings.get("model_key", DEFAULT_MODEL_KEY)
-        ].label
-        if current_provider_key != DEFAULT_PROVIDER_KEY:
-            selected_models[current_provider_key] = self.model_label_var.get()
+        ].label)
+        selected_models[current_provider_key] = self.model_label_var.get()
         selected_endpoints = dict(self.api_endpoint_by_provider)
         current_endpoint = self.custom_endpoint_var.get().strip()
         if current_endpoint:
@@ -10283,6 +10941,7 @@ class CaptionApp:
         )
         state = {
             "provider_key": current_provider_key,
+            "credential_key": self._api_credential_key(),
             "placeholder": "",
             "draft_keys": {},
             "selected_models": selected_models,
@@ -10303,8 +10962,13 @@ class CaptionApp:
             if not state["layout_ready"] or not dialog.winfo_exists():
                 return
             dialog.update_idletasks()
-            target_width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
-            target_height = max(1, dialog.winfo_reqheight())
+            canvas.configure(
+                width=min(frame.winfo_reqwidth(), self.root.winfo_screenwidth() - 100),
+                height=min(frame.winfo_reqheight(), self.root.winfo_screenheight() - 180),
+            )
+            dialog.update_idletasks()
+            target_width = min(max(dialog.winfo_width(), dialog.winfo_reqwidth()), self.root.winfo_screenwidth() - 60)
+            target_height = min(dialog.winfo_reqheight(), self.root.winfo_screenheight() - 100)
             dialog.geometry(f"{target_width}x{target_height}")
             dialog.update_idletasks()
 
@@ -10312,7 +10976,7 @@ class CaptionApp:
             provider_key = state["provider_key"]
             value = api_key_var.get().strip()
             if value != state["placeholder"]:
-                state["draft_keys"][provider_key] = value
+                state["draft_keys"][state["credential_key"]] = value
             model = model_var.get().strip()
             if model:
                 state["selected_models"][provider_key] = model
@@ -10325,32 +10989,35 @@ class CaptionApp:
         def update_route(_event=None) -> None:
             provider_key = state["provider_key"]
             provider = API_PROVIDERS[provider_key]
-            if provider_key == DEFAULT_PROVIDER_KEY:
-                model_key = next(
-                    (
-                        key
-                        for key, model in MODELS.items()
-                        if model.label == model_var.get()
-                    ),
-                    DEFAULT_MODEL_KEY,
-                )
-                model = MODELS[model_key]
-                billing = model.billing_label()
-                endpoint = model.chat_url_for()
-                route_var.set(endpoint)
-                state["selected_endpoints"][provider_key] = endpoint
-            elif provider_key == "custom":
+            if provider_key == "custom":
                 billing = provider.billing
                 state["selected_endpoints"][provider_key] = route_var.get().strip()
             else:
-                billing = provider.billing
-                route_var.set(provider.chat_url)
-                state["selected_endpoints"][provider_key] = provider.chat_url
+                route = next(
+                    (item for item in provider_routes(provider_key) if item.label == api_route_var.get()),
+                    provider_route(provider_key, endpoint=route_var.get()),
+                )
+                billing = route.label
+                route_var.set(route.chat_url)
+                state["selected_endpoints"][provider_key] = route.chat_url
             route_note_var.set(
                 "请填写 OpenAI 兼容 Base URL 与模型 ID，例如 https://host/v1"
                 if provider_key == "custom"
-                else f"系统已内置 Base URL · {billing}"
+                else f"{billing}\n{route.chat_url.removesuffix('/chat/completions')}"
             )
+            if provider_key != "custom":
+                dialog_route_tooltip.text = route.note or "接口地址随类型同步；失败时不会自动更换计费方式。"
+
+        def change_api_route(_event=None) -> None:
+            capture_current()
+            provider_key = state["provider_key"]
+            route = next(item for item in provider_routes(provider_key) if item.label == api_route_var.get())
+            model_box.configure(values=route.models)
+            if model_var.get() not in route.models:
+                model_var.set(route.models[0] if route.models else "")
+            update_route()
+            capture_current()
+            load_provider_key()
 
         def update_route_visibility() -> None:
             if state["provider_key"] == "custom":
@@ -10360,12 +11027,23 @@ class CaptionApp:
             else:
                 route_label.grid_remove()
                 route_box.grid_remove()
-                route_note_label.grid_remove()
+                route_note_label.grid()
+            if state["provider_key"] == "custom":
+                api_route_label.grid_remove()
+                api_route_box.grid_remove()
+            else:
+                api_route_label.grid()
+                api_route_box.grid()
             resize_dialog_to_content()
 
         def load_provider_key() -> None:
             provider_key = state["provider_key"]
             provider = API_PROVIDERS[provider_key]
+            route = provider_route(provider_key, endpoint=state["selected_endpoints"].get(provider_key, ""))
+            credential_key = api_credential_key(provider_key, route.key)
+            state["credential_key"] = credential_key
+            api_route_box.configure(values=[item.label for item in provider_routes(provider_key)])
+            api_route_var.set(route.label)
             dialog.qianyi_provider_key = provider_key
             provider_var.set(provider.label)
             provider_button.configure(
@@ -10374,11 +11052,11 @@ class CaptionApp:
             connection_state_var.set("●  尚未测试")
             connection_state_label.configure(style="Muted.TLabel")
             connection_test_button.configure(text="测试连接")
-            stored_key = self.settings_store.get_api_key(provider_key)
+            stored_key = self.settings_store.get_api_key(credential_key)
             has_key = bool(stored_key)
-            if provider_key in state["draft_keys"]:
+            if credential_key in state["draft_keys"]:
                 placeholder = ""
-                key_value = state["draft_keys"][provider_key]
+                key_value = state["draft_keys"][credential_key]
             else:
                 placeholder = "*" * 16 if has_key else ""
                 key_value = placeholder
@@ -10386,7 +11064,7 @@ class CaptionApp:
             api_key_var.set(key_value)
             stored_var.set(
                 "已使用 Windows DPAPI 安全保存（脱敏显示）"
-                if has_key and provider_key not in state["draft_keys"]
+                if has_key and credential_key not in state["draft_keys"]
                 else (
                     "待保存"
                     if key_value
@@ -10394,14 +11072,16 @@ class CaptionApp:
                 )
             )
             if provider_key == DEFAULT_PROVIDER_KEY:
-                values = [model.label for model in MODELS.values()]
+                values = list(route.models)
                 selected = state["selected_models"].get(provider_key)
-                if selected not in values:
+                if not selected:
                     selected = MODELS[
                         self.settings.get("model_key", DEFAULT_MODEL_KEY)
                     ].label
+                if not selected:
+                    selected = values[0]
             else:
-                values = list(provider.model_suggestions)
+                values = list(route.models)
                 selected = (
                     state["selected_models"].get(provider_key)
                     or provider.default_model
@@ -10439,6 +11119,7 @@ class CaptionApp:
             )
 
         model_box.bind("<<ComboboxSelected>>", update_route)
+        api_route_box.bind("<<ComboboxSelected>>", change_api_route)
         route_box.bind("<<ComboboxSelected>>", capture_current)
         route_box.bind("<FocusOut>", capture_current)
 
@@ -10466,7 +11147,7 @@ class CaptionApp:
             if typed_value and typed_value != state["placeholder"]:
                 secret = typed_value
             else:
-                secret = self.settings_store.get_api_key(provider_key)
+                secret = self.settings_store.get_api_key(state["credential_key"])
             endpoint = route_var.get().strip()
             model_key = DEFAULT_MODEL_KEY
             if provider_key == DEFAULT_PROVIDER_KEY:
@@ -10521,7 +11202,7 @@ class CaptionApp:
             """Show a local, non-generating configuration health report."""
             provider_key = state["provider_key"]
             typed_value = api_key_var.get().strip()
-            stored_key = self.settings_store.get_api_key(provider_key)
+            stored_key = self.settings_store.get_api_key(state["credential_key"])
             has_api_key = bool(
                 (typed_value and typed_value != state["placeholder"])
                 or stored_key
@@ -10550,6 +11231,7 @@ class CaptionApp:
                 concurrency=concurrency,
                 context_length=llama_context_length_var.get(),
                 gpu_layers=llama_gpu_layers_var.get(),
+                strata_options=self._strata_options(),
             )
             report = tk.Toplevel(dialog)
             report.title("运行诊断")
@@ -10885,6 +11567,10 @@ class CaptionApp:
             is_huggingface = is_local and local_runtime == "huggingface"
             is_lmstudio = is_local and local_runtime == "lmstudio"
             is_llamacpp = is_local and local_runtime == "llamacpp"
+            if is_local and local_runtime == "strata":
+                strata_frame.grid()
+            else:
+                strata_frame.grid_remove()
             visible_widgets = (
                 huggingface_widgets if is_huggingface
                 else lmstudio_widgets if is_lmstudio
@@ -10969,9 +11655,10 @@ class CaptionApp:
                 state=(
                     tk.DISABLED
                     if is_local
-                    else (tk.NORMAL if provider.allows_custom_endpoint else "readonly")
+                    else tk.NORMAL
                 )
             )
+            api_route_box.configure(state=tk.DISABLED if is_local else "readonly")
             route_box.configure(
                 state=(
                     tk.DISABLED
@@ -10981,7 +11668,7 @@ class CaptionApp:
             )
             entry.configure(state=api_state)
             connection_test_button.configure(state=api_state)
-            mtp_switch.set_enabled(is_huggingface)
+            mtp_switch.set_enabled(is_huggingface or (is_local and local_runtime == "strata"))
             thinking_switch.set_enabled(True)
             portal_button.configure(
                 state=(
@@ -11007,13 +11694,13 @@ class CaptionApp:
         def clear_key() -> None:
             if messagebox.askyesno("清除 API Key", "确定清除已保存的 API Key？", parent=dialog):
                 try:
-                    self.settings_store.set_api_key("", state["provider_key"])
+                    self.settings_store.set_api_key("", state["credential_key"])
                 except OSError as error:
                     messagebox.showerror("清除失败", str(error), parent=dialog)
                     return
                 api_key_var.set("")
                 state["placeholder"] = ""
-                state["draft_keys"][state["provider_key"]] = ""
+                state["draft_keys"][state["credential_key"]] = ""
                 stored_var.set("未设置")
 
         def close_dialog() -> None:
@@ -11069,6 +11756,7 @@ class CaptionApp:
                         DEFAULT_MODEL_KEY,
                     )
                     self.settings["model_key"] = model_key
+                    self.api_model_by_provider[provider_key] = model_value
                 elif provider_key in PUBLIC_PROVIDER_KEYS and model_value:
                     self.api_model_by_provider[provider_key] = model_value
 
@@ -11149,8 +11837,8 @@ class CaptionApp:
             close_dialog()
             self.log(f"平台设置已保存：{self._platform_log_summary()}")
 
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=8, column=0, columnspan=3, sticky=tk.E, pady=(18, 0))
+        buttons = ttk.Frame(footer)
+        buttons.pack(side=tk.RIGHT)
         ttk.Button(buttons, text="清除密钥", command=clear_key).pack(side=tk.LEFT)
         ttk.Button(buttons, text="取消", command=close_dialog).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(
@@ -11160,8 +11848,22 @@ class CaptionApp:
         # already chosen a typography bucket. Apply the same readable input
         # size to these late-created controls before measuring the dialog.
         self._adaptive_typography(force=True)
-        center_dialog(dialog, self.root)
         state["layout_ready"] = True
+        resize_dialog_to_content()
+        center_dialog(dialog, self.root)
+
+        def scroll_settings(event):
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                delta = 120 if getattr(event, "num", 0) == 4 else -120
+            canvas.yview_scroll(-max(1, abs(delta) // 120) if delta > 0 else max(1, abs(delta) // 120), "units")
+            return "break"
+
+        pending_widgets = [frame]
+        while pending_widgets:
+            widget = pending_widgets.pop()
+            widget.bind("<MouseWheel>", scroll_settings, add="+")
+            pending_widgets.extend(widget.winfo_children())
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         dialog.grab_set()
         dialog.lift()
@@ -11175,7 +11877,7 @@ class CaptionApp:
         folder = self.folder_var.get().strip()
         recent = [folder] + [value for value in self.settings.get("recent_folders", []) if value != folder] if folder else self.settings.get("recent_folders", [])
         provider_key = self._provider_key()
-        if provider_key != DEFAULT_PROVIDER_KEY and self.model_label_var.get().strip():
+        if self.model_label_var.get().strip():
             self.api_model_by_provider[provider_key] = self.model_label_var.get().strip()
         endpoint = self.custom_endpoint_var.get().strip()
         if endpoint:
@@ -11193,6 +11895,7 @@ class CaptionApp:
             "subject_filter": self.subject_filter_var.get().strip(),
             "backend": self.backend_var.get(),
             "local_runtime": self.local_runtime_var.get(),
+            "strata_options": self._strata_options(strict=False),
             "local_model_folder": self.local_model_var.get().strip(),
             "lmstudio_base_url": self.lmstudio_base_url_var.get().strip(),
             "lmstudio_model": self.lmstudio_model_var.get().strip(),
@@ -11297,7 +12000,7 @@ class CaptionApp:
         prompt = self._raw_prompt()
         provider_key = self._provider_key()
         provider = API_PROVIDERS[provider_key]
-        api_key = self.settings_store.get_api_key(provider_key)
+        api_key = self.settings_store.get_api_key(self._api_credential_key())
         custom_endpoint = self.custom_endpoint_var.get().strip()
         if not folder.is_dir():
             messagebox.showwarning("提示", "请选择有效的项目目录", parent=self.root)
@@ -11314,7 +12017,17 @@ class CaptionApp:
                     parent=self.root,
                 )
                 return None
-            if self.local_runtime_var.get() == "lmstudio":
+            if self.local_runtime_var.get() == "strata":
+                if self.strata_busy:
+                    messagebox.showwarning("Strata", "内核正在准备或模型正在加载，请完成后再开始反推", parent=self.root)
+                    return None
+                try:
+                    validate_qwen4_files(self._strata_options())
+                    runtime_layout(self.strata_vars["runtime_dir"].get())
+                except (OSError, ValueError, tk.TclError) as error:
+                    messagebox.showwarning("Strata", str(error), parent=self.root)
+                    return None
+            elif self.local_runtime_var.get() == "lmstudio":
                 endpoint = self.lmstudio_base_url_var.get().strip()
                 model_id = self.lmstudio_model_var.get().strip()
                 if not endpoint.casefold().startswith(("http://", "https://")):
@@ -11462,20 +12175,23 @@ class CaptionApp:
         provider = API_PROVIDERS[provider_key]
         api_model = self._api_model()
         api_endpoint = self.custom_endpoint_var.get().strip()
-        if provider_key == DEFAULT_PROVIDER_KEY:
-            # Refresh the visible route at task start as well as during model
-            # selection.  This covers an app that stayed open across a plan
-            # expiry; CaptionClient also re-evaluates the date defensively.
-            api_endpoint = MODELS[model_key].chat_url_for()
+        if provider_key != "custom":
+            api_endpoint = self._api_route().chat_url
             self.custom_endpoint_var.set(api_endpoint)
             self.api_endpoint_by_provider[provider_key] = api_endpoint
-            self.billing_var.set(MODELS[model_key].billing_label())
-        sampling = self._sampling_values()
+            self.billing_var.set(self._api_route().label)
+        try:
+            sampling = self._sampling_values(strict=True)
+        except (ValueError, tk.TclError) as error:
+            messagebox.showerror("采样参数", str(error), parent=self.root)
+            return
         caption_style = self.caption_style_var.get()
         subject_filter = self.subject_filter_var.get().strip()
         backend = self.backend_var.get()
         local_model_folder = self.local_model_var.get().strip()
         local_runtime = self.local_runtime_var.get()
+        strata_options = self._strata_options(strict=backend == "local" and local_runtime == "strata")
+        strata_runtime = self.strata_runtime
         concurrency_recommendation = recommended_concurrency(
             backend,
             local_runtime,
@@ -11530,7 +12246,10 @@ class CaptionApp:
                     f"资源提示：当前并发 {concurrency}，{LOCAL_RUNTIME_LABELS.get(local_runtime, '本地模型')}"
                     f"建议从 {concurrency_recommendation} 开始；提高并发会增加显存/内存压力"
                 )
-            if local_runtime == "lmstudio":
+            if local_runtime == "strata":
+                self.log(f"开始任务：Strata / {Path(strata_options['model_path']).name} / 上下文 {strata_options['context_length']} / 并发 {concurrency}")
+                self.log(f"Strata 请求控制：思考 {strata_options['reasoning_effort']} / 惩罚窗口 {strata_options['penalty_last_n']} tokens / MTP {'开启' if enable_mtp else '关闭'}")
+            elif local_runtime == "lmstudio":
                 profile_label = LMSTUDIO_LOAD_PROFILE_LABELS.get(
                     self.lmstudio_load_profile_var.get(),
                     LMSTUDIO_LOAD_PROFILE_LABELS[LMSTUDIO_LOAD_PROFILE_DEFAULT],
@@ -11560,10 +12279,10 @@ class CaptionApp:
         else:
             self.log(
                 f"开始任务：{provider.label} / {api_model} / "
-                f"{MODELS[model_key].billing_label() if provider_key == DEFAULT_PROVIDER_KEY else provider.billing}"
+                f"{self._api_route().label}"
             )
         if backend != "local" or local_runtime != "lmstudio":
-            self.log(self._sampling_log_summary(sampling))
+            self.log(self._sampling_log_summary(sampling, self._api_supported_parameters() if backend == "api" else None))
         self.log(
             f"打标策略：{self.focus_label_var.get()} / "
             f"{'中文' if output_language == 'zh' else 'English'}"
@@ -11606,6 +12325,8 @@ class CaptionApp:
                 enable_mtp=enable_mtp,
                 remove_thinking_tags=remove_thinking_tags,
                 write_output=context != "single",
+                strata_options=strata_options,
+                strata_runtime=strata_runtime,
             )
 
         thread_name = "single-caption-controller" if context == "single" else "batch-controller"
@@ -12219,6 +12940,15 @@ class CaptionApp:
                     self.single_status_var.set(f"● {detail}")
                 if hasattr(self, "system_maintenance_state_var"):
                     self.system_maintenance_state_var.set(detail)
+                if self.local_runtime_var.get() == "strata":
+                    self.strata_status_var.set(detail)
+                    self._refresh_strata_panels()
+            elif kind in {"strata_action_progress", "strata_action_done"}:
+                self.strata_status_var.set(payload["detail"])
+                if kind == "strata_action_done":
+                    self.strata_busy = False
+                    self.log("Strata：" + payload["detail"])
+                self._refresh_strata_panels()
             elif kind == "single_media_probe_result":
                 self._apply_single_media_probe(payload)
             elif kind == "single_clip_ready":
@@ -12372,7 +13102,9 @@ class CaptionApp:
                     continue
                 button.configure(state=tk.NORMAL, text="测试连接")
                 if payload.get("ok"):
-                    variable.set(f"●  连接正常 · {payload.get('latency_ms', 0)} ms")
+                    # Some plan /models endpoints are public. A successful
+                    # GET verifies reachability, not paid inference rights.
+                    variable.set(f"●  接口可达 · {payload.get('latency_ms', 0)} ms")
                     label.configure(style="StatusSuccess.TLabel")
                 else:
                     error = str(payload.get("error") or "连接失败")
@@ -12650,8 +13382,10 @@ class CaptionApp:
             f"耗时 {summary.elapsed_seconds:.1f} 秒；日志 {journal_dir}"
         )
         self._restore_single_controls(assume_idle=True)
+        self._refresh_strata_panels()
 
     def _handle_done(self, status: str, summary: BatchSummary, journal_dir: Path) -> None:
+        self._refresh_strata_panels()
         self.last_failed_paths = [
             path for path, _detail in summary.failures
             if path.is_file() and self._is_media_path(path)
@@ -12988,7 +13722,11 @@ class CaptionApp:
         if not caption:
             messagebox.showwarning("提示", "结果不能为空", parent=self.root)
             return
-        write_caption(path, caption)
+        try:
+            write_caption(path, caption)
+        except CaptionRefusedError as error:
+            messagebox.showerror("无法保存标注", str(error), parent=self.root)
+            return
         self._set_item(path, "success", caption)
         self.log(f"已保存修改：{self._relative_path(path)}")
 
@@ -13132,6 +13870,9 @@ class CaptionApp:
             self.media_edit_cancelled.set()
             media_edit_worker.close()
         self.hardware_monitor.stop()
+        if self.strata_token:
+            self.strata_token.cancel()
+        self.strata_runtime.close()
         try:
             self._save_workspace_settings()
         except (OSError, ValueError, tk.TclError):
@@ -13198,24 +13939,36 @@ def main() -> None:
         expected_provider_icons = {*PUBLIC_PROVIDER_KEYS, "connection"}
         if set(app.provider_icons) != expected_provider_icons:
             raise RuntimeError("供应商图标资源不完整")
-        # Regression check for the Windows taskbar restore path.  This used to
-        # leave the app permanently suspended when Tk delivered <Map> before
-        # its state changed back from ``iconic``.
+        # Exercise real taskbar commands with an open modal; calling a repair
+        # helper here used to mask the hidden-dialog grab that blocks restore.
         if sys.platform == "win32":
-            root.update_idletasks()
-            root.iconify()
-            root.update()
-            restore_windows_window(root)
-            app._resume_after_window_map()
-            for _ in range(3):
-                root.update_idletasks()
+            app.show_workspace()
+            post = ctypes.windll.user32.PostMessageW
+            post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            post.restype = wintypes.BOOL
+            for expected_state in ("normal", "zoomed"):
+                root.state(expected_state)
                 root.update()
-            if (
-                str(root.state()) != "normal"
-                or not root.winfo_viewable()
-                or app._window_suspended
-            ):
-                raise RuntimeError("窗口最小化后无法恢复到可见状态")
+                dialog = app.open_platform_config()
+                root.update()
+                try:
+                    root.iconify()
+                    root.update()
+                    restored = tk.BooleanVar(root, False)
+                    root.after(100, lambda: post(_windows_root_hwnd(root), 0x0112, 0xF120, 0))
+                    root.after(900, lambda: restored.set(True))
+                    root.wait_variable(restored)
+                    if (
+                        str(root.state()) != expected_state
+                        or not root.winfo_viewable()
+                        or app._window_suspended
+                        or not dialog.winfo_viewable()
+                        or root.grab_current() is not dialog
+                    ):
+                        raise RuntimeError("窗口最小化后无法恢复主界面与设置弹窗")
+                finally:
+                    dialog.destroy()
+            root.state("normal")
         # Navigation must remain responsive even if a worker is still alive.
         # This reproduces the system-info -> image/video path that previously
         # focused the button but returned before changing the visible page.

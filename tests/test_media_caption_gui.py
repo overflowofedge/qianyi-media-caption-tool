@@ -1,5 +1,6 @@
 from pathlib import Path
 from collections import Counter
+import os
 import tempfile
 import threading
 import time
@@ -28,6 +29,94 @@ class MemorySecretStore(core.SecretStore):
 
 
 class GuiTests(unittest.TestCase):
+    def test_api_route_switch_syncs_model_aliases_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = self._store(Path(directory), api_key="fake-key")
+            root = tk.Tk()
+            app = gui.CaptionApp(root, store, show_splash=False)
+            dialog = None
+            try:
+                app.show_workspace()
+                root.geometry("1366x768")
+                app.model_label_var.set(core.MODELS["seed-2.1-pro-turbo"].label)
+                app._model_changed()
+                app.api_route_label_var.set(core.provider_route("volcengine", "coding").label)
+                app._api_route_changed()
+                self.assertEqual(core.CODING_CHAT_URL, app.custom_endpoint_var.get())
+                self.assertNotIn(core.MODELS["seed-2.1-pro-turbo"].label, app.model_box.cget("values"))
+                app.model_label_var.set(core.MODELS["seed-2.1-pro"].label)
+                app._model_changed()
+                self.assertEqual("doubao-seed-2.1-pro", app._api_model())
+                self.assertEqual(app.model_box.cget("values"), app.single_compact_model_box.cget("values"))
+                for theme in ("day", "night"):
+                    app._set_theme(theme)
+                    root.update_idletasks()
+                    for box in (app.api_route_box, app.single_compact_route_box):
+                        self.assertEqual("readonly", str(box.cget("state")))
+                        self.assertGreater(box.winfo_reqheight(), 18)
+                app._save_workspace_settings()
+                self.assertEqual(core.CODING_CHAT_URL, store.load()["api_endpoints"]["volcengine"])
+                app.provider_label_var.set(core.API_PROVIDERS["openai"].label)
+                app._provider_changed()
+                app.provider_label_var.set(core.API_PROVIDERS["volcengine"].label)
+                app._provider_changed()
+                self.assertEqual(core.CODING_CHAT_URL, app.custom_endpoint_var.get())
+                self.assertEqual("doubao-seed-2.1-pro", app._api_model())
+
+                dialog = app.open_platform_config()
+                route_box = dialog.qianyi_api_route_box
+                route_box.set(core.provider_route("volcengine", "standard").label)
+                route_box.event_generate("<<ComboboxSelected>>")
+                root.update()
+                self.assertIn(core.MODELS["seed-2.1-pro-turbo"].label, dialog.qianyi_model_box.cget("values"))
+                self.assertEqual(core.STANDARD_CHAT_URL, dialog.qianyi_route_box.get())
+                self.assertEqual(core.CODING_CHAT_URL, app.custom_endpoint_var.get())
+                self.assertGreater(route_box.winfo_width(), 200)
+            finally:
+                if dialog is not None and dialog.winfo_exists():
+                    dialog.destroy()
+                app.close()
+            root = tk.Tk()
+            app = gui.CaptionApp(root, store, show_splash=False)
+            try:
+                self.assertEqual(core.CODING_CHAT_URL, app.custom_endpoint_var.get())
+                self.assertEqual("doubao-seed-2.1-pro", app._api_model())
+            finally:
+                app.close()
+
+    def test_route_switch_keeps_subscription_key_separate_from_standard_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = self._store(Path(directory))
+            store.set_api_key("standard-key", "qwen")
+            store.set_api_key("coding-key", "qwen__coding")
+            root = tk.Tk()
+            app = gui.CaptionApp(root, store, show_splash=False)
+            dialog = None
+            try:
+                app.provider_label_var.set(core.API_PROVIDERS["qwen"].label)
+                app._provider_changed()
+                self.assertEqual("qwen", app._api_credential_key())
+                app.api_route_label_var.set(core.provider_route("qwen", "coding").label)
+                app._api_route_changed()
+                self.assertEqual("qwen__coding", app._api_credential_key())
+                self.assertEqual("qwen3.7-plus", app._api_model())
+                dialog = app.open_platform_config()
+                self.assertEqual(core.provider_route("qwen", "coding").chat_url, dialog.qianyi_route_box.get())
+                route_box = dialog.qianyi_api_route_box
+                route_box.set(core.provider_route("qwen", "standard").label)
+                route_box.event_generate("<<ComboboxSelected>>")
+                root.update()
+                self.assertEqual("standard-key", store.get_api_key("qwen"))
+                self.assertEqual("coding-key", store.get_api_key("qwen__coding"))
+                app.provider_label_var.set(core.API_PROVIDERS["moonshot"].label)
+                app._provider_changed()
+                self.assertEqual("disabled", str(app.sampling_control_keys["temperature"].cget("state")))
+                self.assertEqual("normal", str(app.sampling_control_keys["max_tokens"].cget("state")))
+            finally:
+                if dialog is not None and dialog.winfo_exists():
+                    dialog.destroy()
+                app.close()
+
     @staticmethod
     def _store(
         root_path: Path,
@@ -75,6 +164,154 @@ class GuiTests(unittest.TestCase):
             self.assertEqual("normal", root.state())
         finally:
             root.destroy()
+
+    @staticmethod
+    def _pump_until(root, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            root.update()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows taskbar restore")
+    def test_taskbar_restore_with_open_modal_settings(self):
+        import ctypes
+        from ctypes import wintypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = tk.Tk()
+            app = gui.CaptionApp(root, self._store(Path(directory)), show_splash=False)
+            dialog = None
+            try:
+                app.show_workspace()
+                root.update()
+                dialog = app.open_platform_config()
+                root.update()
+                self.assertEqual(dialog, root.grab_current())
+                hwnd = gui._windows_root_hwnd(root)
+                user32 = ctypes.windll.user32
+                post = user32.PostMessageW
+                post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                post.restype = wintypes.BOOL
+                for _ in range(3):
+                    # A programmatic minimize also reproduces remote-desktop
+                    # and shell paths while a modal owns the input grab.
+                    root.iconify()
+                    self.assertTrue(self._pump_until(root, lambda: app._window_suspended))
+                    self.assertIsNone(root.grab_current())
+                    minimized = tk.BooleanVar(root, False)
+                    dwell_ms = int(float(os.environ.get("MEDIA_CAPTION_MINIMIZE_TEST_SECONDS", "0.3")) * 1000)
+                    root.after(dwell_ms, lambda: minimized.set(True))
+                    root.wait_variable(minimized)
+                    self.assertTrue(app._window_is_iconic())
+                    self.assertTrue(app._window_suspended)
+                    self.assertIsNotNone(app.events_after_id)
+                    app._post_event("progress", {"completed": 7, "total": 10, "eta": 1})
+                    self.assertTrue(self._pump_until(root, lambda: app.progress_var.get() == 70))
+                    # Post the same SC_RESTORE as the taskbar; do not invoke
+                    # the app's resume method or force the native window open.
+                    self.assertTrue(post(hwnd, 0x0112, 0xF120, 0))  # SC_RESTORE
+                    self.assertTrue(self._pump_until(
+                        root,
+                        lambda: not app._window_is_iconic() and not app._window_suspended,
+                    ), "Taskbar restore was blocked while a modal dialog was open")
+                    self.assertTrue(self._pump_until(root, dialog.winfo_viewable))
+                    self.assertEqual(dialog, root.grab_current())
+                dialog.destroy()
+                dialog = None
+                for theme in ("day", "night"):
+                    app._set_theme(theme)
+                    root.update()
+                    self.assertTrue(root.winfo_viewable())
+            finally:
+                if dialog is not None and dialog.winfo_exists():
+                    dialog.destroy()
+                app.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows maximized restore")
+    def test_taskbar_restore_preserves_maximized_state_without_map_event(self):
+        import ctypes
+        from ctypes import wintypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = tk.Tk()
+            app = gui.CaptionApp(root, self._store(Path(directory)), show_splash=False)
+            try:
+                app.show_workspace()
+                root.state("zoomed")
+                root.update()
+                root.unbind("<Map>")
+                root.iconify()
+                self.assertTrue(self._pump_until(root, lambda: app._window_suspended))
+                hwnd = gui._windows_root_hwnd(root)
+                show = ctypes.windll.user32.ShowWindow
+                show.argtypes = [wintypes.HWND, ctypes.c_int]
+                show.restype = wintypes.BOOL
+                show(hwnd, 9)  # Native restore preserves the previous maximized placement.
+                self.assertTrue(self._pump_until(root, lambda: not app._window_suspended))
+                self.assertEqual("zoomed", root.state())
+                self.assertTrue(root.winfo_viewable())
+            finally:
+                app.close()
+
+    def test_restore_watch_survives_layout_failure_and_does_not_unminimize_itself(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = tk.Tk()
+            app = gui.CaptionApp(root, self._store(Path(directory)), show_splash=False)
+            try:
+                app.show_workspace()
+                root.update()
+                root.iconify()
+                self.assertTrue(self._pump_until(root, lambda: app._window_suspended))
+                app._resume_after_window_map()
+                self.assertTrue(app._window_is_iconic())
+                self.assertTrue(app._window_suspended)
+                root.unbind("<Map>")
+                root.deiconify()
+                pending = app._window_watch_after_id
+                root.after_cancel(pending)
+                with mock.patch.object(app.gallery, "refresh_layout", side_effect=tk.TclError("layout test")):
+                    app._watch_window_state()
+                self.assertFalse(app._window_suspended)
+                self.assertIsNotNone(app._window_watch_after_id)
+                self.assertIn(app._window_watch_after_id, root.tk.call("after", "info"))
+                root.after_cancel(app._window_watch_after_id)
+                app._watch_window_state()
+                self.assertTrue(root.winfo_viewable())
+            finally:
+                app.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows native combobox grab")
+    def test_taskbar_restore_releases_tcl_combobox_popup_grab(self):
+        import ctypes
+        from ctypes import wintypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = tk.Tk()
+            app = gui.CaptionApp(root, self._store(Path(directory)), show_splash=False)
+            try:
+                app.show_workspace()
+                root.update()
+                root.tk.call("ttk::combobox::Post", app.provider_box._w)
+                root.update()
+                grab = str(root.tk.call("grab", "current", root._w))
+                self.assertIn("popdown", grab)
+                root.iconify()
+                self.assertTrue(self._pump_until(root, lambda: app._window_suspended))
+                self.assertFalse(root.tk.call("grab", "current", root._w))
+                post = ctypes.windll.user32.PostMessageW
+                post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                post.restype = wintypes.BOOL
+                post(gui._windows_root_hwnd(root), 0x0112, 0xF120, 0)
+                self.assertTrue(self._pump_until(root, lambda: not app._window_suspended))
+                self.assertFalse(root.tk.call("grab", "current", root._w))
+                app._set_theme("day")
+                root.update()
+                self.assertTrue(root.winfo_viewable())
+            finally:
+                app.close()
 
     def test_gallery_resize_reflows_existing_cards_without_rebuilding(self):
         root = tk.Tk()
@@ -176,7 +413,8 @@ class GuiTests(unittest.TestCase):
                 title_forget.assert_not_called()
                 search_forget.assert_not_called()
 
-                app._window_unmapped(SimpleNamespace(widget=root))
+                with mock.patch.object(app, "_window_is_iconic", return_value=True):
+                    app._window_unmapped(SimpleNamespace(widget=root))
                 self.assertTrue(app._window_suspended)
                 app._preview_resized(SimpleNamespace(width=600, height=400))
                 self.assertIsNone(app._preview_resize_after)
@@ -251,7 +489,7 @@ class GuiTests(unittest.TestCase):
                 app.media_mode_var.set("video")
                 app.caption_style_var.set("phrases")
                 app.subject_filter_var.set("主角")
-                app.model_label_var.set(core.MODELS["seed-2.0-pro"].label)
+                app.model_label_var.set(core.MODELS["seed-2.0-lite"].label)
                 app.focus_label_var.set("风格 LoRA")
                 app.output_language_var.set("en")
                 app.trigger_word_var.set("qianyi_style")
@@ -266,7 +504,7 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual("video", captured["mode"])
                 self.assertEqual("phrases", captured["caption_style"])
                 self.assertEqual("主角", captured["subject_filter"])
-                self.assertEqual("seed-2.0-pro", captured["model_key"])
+                self.assertEqual("seed-2.0-lite", captured["model_key"])
                 self.assertEqual("api", captured["backend"])
                 self.assertEqual("style", captured["labeling_focus"])
                 self.assertEqual("en", captured["output_language"])
@@ -276,7 +514,8 @@ class GuiTests(unittest.TestCase):
                 root.update_idletasks()
                 app.close()
 
-    def test_local_backend_starts_without_api_key_and_uses_model_folder(self):
+    def test_strata_backend_starts_without_api_key_and_uses_model_components(self):
+        from test_media_caption_strata import model_files
         with tempfile.TemporaryDirectory() as directory:
             root_path = Path(directory)
             model_folder = root_path / "model"
@@ -302,6 +541,8 @@ class GuiTests(unittest.TestCase):
             root.withdraw()
             app = gui.CaptionApp(root, self._store(root_path), show_splash=False)
             try:
+                for key, value in model_files(model_folder).items():
+                    app.strata_vars[key].set(value)
                 app._set_system_prompt("单元测试系统提示词")
                 app.folder_var.set(str(root_path))
                 app.backend_var.set("local")
@@ -319,7 +560,8 @@ class GuiTests(unittest.TestCase):
                 self.assertTrue(finished.is_set())
                 self.assertEqual("local", captured["backend"])
                 self.assertEqual(str(model_folder), captured["local_model_folder"])
-                self.assertEqual("huggingface", captured["local_runtime"])
+                self.assertEqual("strata", captured["local_runtime"])
+                self.assertEqual(app.strata_vars["vision_path"].get(), captured["strata_options"]["vision_path"])
                 self.assertEqual(4, captured["concurrency"])
                 self.assertEqual("normal", str(app.concurrency_box.cget("state")))
                 self.assertEqual("", captured["api_key"])
@@ -503,6 +745,38 @@ class GuiTests(unittest.TestCase):
                 root.update_idletasks()
                 app.close()
 
+    def test_refusal_reason_reaches_result_details_and_cannot_be_saved_from_single(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root_path = Path(directory)
+            image = root_path / "sample.jpg"
+            Image.new("RGB", (24, 24)).save(image)
+            detail = "模型拒绝反推：抱歉，我无法描述该图片，因为它涉及敏感内容；未写入或覆盖 TXT"
+            root = tk.Tk()
+            app = gui.CaptionApp(root, self._store(root_path), show_splash=False)
+            try:
+                app.folder_var.set(str(root_path))
+                app._handle_scan(core.scan_media(root_path, "image"))
+                app.selected_paths = {str(image)}
+                app._display_selection()
+                app._post_event("status", {"path": image, "status": "failed", "detail": detail})
+                app._process_events()
+                self.assertEqual("failed", app.items[str(image)]["status"])
+                self.assertEqual(detail, app.items[str(image)]["detail"])
+                row = app.path_rows[str(image)]
+                self.assertIn("敏感内容", app.tree.item(row, "values")[2])
+                self.assertIn(detail, app.log_text.get("1.0", "end-1c"))
+                self.assertFalse(core.caption_path_for(image).exists())
+                app.single_task_kind = "image"
+                app.single_task_path = image
+                app._handle_single_status({"path": image, "status": "failed", "detail": detail})
+                self.assertEqual(detail, app.single_image_result_text.get("1.0", "end-1c"))
+                with mock.patch.object(gui.filedialog, "asksaveasfilename") as choose:
+                    app.save_single_result()
+                    choose.assert_not_called()
+                self.assertIn("不能保存", app.single_status_var.get())
+            finally:
+                app.close()
+
     def test_relabel_overwrites_txt_and_refreshes_selected_result(self):
         with tempfile.TemporaryDirectory() as directory:
             root_path = Path(directory)
@@ -531,8 +805,8 @@ class GuiTests(unittest.TestCase):
                     app.result_text.get("1.0", tk.END).strip(),
                 )
                 self.assertIn("正在生成", app.result_state_var.get())
-                self.assertIn(
-                    "生成中",
+                self.assertEqual(
+                    "标注结果",
                     app.inspector_tabs.tab(app.result_tab, option="text"),
                 )
 
@@ -558,8 +832,8 @@ class GuiTests(unittest.TestCase):
                 )
                 self.assertIn("已更新", app.result_state_var.get())
                 self.assertIn("1.3 秒", app.result_state_var.get())
-                self.assertIn(
-                    "已更新",
+                self.assertEqual(
+                    "标注结果",
                     app.inspector_tabs.tab(app.result_tab, option="text"),
                 )
             finally:
@@ -1092,7 +1366,7 @@ class GuiTests(unittest.TestCase):
                 self.assertTrue(app.sampling_summary_var.get())
                 self.assertFalse(app.sampling_expanded)
                 self.assertNotIn("sampling", app.nav_buttons)
-                self.assertIn("platform", app.nav_buttons)
+                self.assertNotIn("platform", app.nav_buttons)
             finally:
                 root.update_idletasks()
                 app.close()
@@ -1173,7 +1447,7 @@ class GuiTests(unittest.TestCase):
                 app._backend_changed()
                 root.update_idletasks()
                 self.assertEqual("disabled", str(app.single_compact_provider_box.cget("state")))
-                self.assertEqual("normal", str(app.single_compact_local_model_entry.cget("state")))
+                self.assertEqual("disabled", str(app.single_compact_local_model_entry.cget("state")))
 
                 app.local_runtime_label_var.set("llama.cpp 原生 GGUF")
                 app._single_local_runtime_changed()
@@ -1484,10 +1758,10 @@ class GuiTests(unittest.TestCase):
             try:
                 app.provider_label_var.set(core.API_PROVIDERS["openai"].label)
                 app._provider_changed()
-                self.assertEqual("readonly", str(app.model_box.cget("state")))
+                self.assertEqual("normal", str(app.model_box.cget("state")))
                 self.assertIn("gpt-5.6-sol", app.model_box.cget("values"))
                 self.assertIn("gpt-5.5", app.model_box.cget("values"))
-                self.assertIn("gpt-4.1", app.model_box.cget("values"))
+                self.assertIn("gpt-6.3-astra", app.model_box.cget("values"))
                 self.assertEqual("readonly", str(app.endpoint_box.cget("state")))
                 self.assertEqual(
                     core.API_PROVIDERS["openai"].chat_url,
@@ -1549,7 +1823,7 @@ class GuiTests(unittest.TestCase):
                     "", dialog.qianyi_local_concurrency_note.winfo_manager()
                 )
                 self.assertIn("Base URL", labels)
-                self.assertIn("系统已内置", dialog.qianyi_route_note_var.get())
+                self.assertIn("api.openai.com/v1", dialog.qianyi_route_note_var.get())
                 self.assertEqual("", dialog.qianyi_route_label.winfo_manager())
                 self.assertEqual("", dialog.qianyi_route_box.winfo_manager())
                 self.assertFalse(dialog.qianyi_mtp_switch.enabled)
@@ -1611,7 +1885,10 @@ class GuiTests(unittest.TestCase):
                         dialog.qianyi_provider_button.winfo_width(),
                     ),
                 )
-                self.assertGreater(dialog.winfo_height(), builtin_dialog_height)
+                # Built-in routes now have an interface selector and a URL
+                # summary; custom replaces those with editable URL fields.
+                # Both layouts must fit the screen and remain scrollable.
+                self.assertLessEqual(dialog.winfo_height(), root.winfo_screenheight())
                 self.assertGreaterEqual(
                     dialog.winfo_height(), dialog.winfo_reqheight()
                 )
@@ -1647,7 +1924,8 @@ class GuiTests(unittest.TestCase):
                 ).invoke()
                 dialog.update()
                 local_entry = dialog.qianyi_local_model_entry
-                self.assertEqual("normal", str(local_entry.cget("state")))
+                self.assertEqual("disabled", str(local_entry.cget("state")))
+                self.assertEqual((gui.LOCAL_RUNTIME_LABELS["strata"],), tuple(dialog.qianyi_local_runtime_box.cget("values")))
                 self.assertEqual(
                     "pack", dialog.qianyi_local_concurrency_note.winfo_manager()
                 )
@@ -1715,7 +1993,7 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(
                     "normal", str(dialog.qianyi_provider_button.cget("state"))
                 )
-                self.assertEqual("readonly", str(dialog.qianyi_model_box.cget("state")))
+                self.assertEqual("normal", str(dialog.qianyi_model_box.cget("state")))
                 next(
                     widget for widget in radio_buttons
                     if widget.cget("text") == "本地模型"
@@ -2444,6 +2722,11 @@ class GuiTests(unittest.TestCase):
                     background=gui.THEMES["day"]["input_readonly"]
                 )
                 app._set_release_notes("主题渲染回归测试")
+                # Release notes are in a scrolling page. Bring them into the
+                # viewport before sampling pixels rather than cropping below
+                # the window and mistaking black padding for a palette bug.
+                root.update_idletasks()
+                app.system_info_canvas.yview_moveto(1.0)
                 deadline = time.monotonic() + 0.35
                 while time.monotonic() < deadline:
                     root.update()
@@ -2561,6 +2844,139 @@ class GuiTests(unittest.TestCase):
             finally:
                 root.update_idletasks()
                 app.close()
+
+
+class ResponsiveWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.callback_errors = []
+        self.root.report_callback_exception = lambda *error: self.callback_errors.append(error)
+        with mock.patch.object(gui.HardwareMonitor, "start"):
+            self.app = gui.CaptionApp(
+                self.root, GuiTests._store(Path(self.directory.name)), show_splash=False
+            )
+        self.app.show_workspace()
+        self.root.minsize(1024, 720)
+
+    def tearDown(self):
+        self.app.close()
+        self.directory.cleanup()
+        self.assertEqual([], self.callback_errors)
+
+    def settle(self):
+        for _ in range(4):
+            self.root.update_idletasks()
+            self.root.update()
+
+    def test_columns_actions_and_seed_remain_accessible_across_sizes_and_themes(self):
+        for theme in ("day", "night", "day"):
+            self.app._set_theme(theme)
+            for width, height in ((1780, 1000), (1600, 900), (1366, 768), (1024, 720)):
+                with self.subTest(theme=theme, width=width):
+                    self.app.show_workspace()
+                    self.root.geometry(f"{width}x{height}+20+20")
+                    self.settle()
+                    self.app._set_initial_sash()
+                    self.settle()
+                    workspace = self.app.workspace
+                    for panel in workspace.winfo_children():
+                        self.assertLessEqual(panel.winfo_x() + panel.winfo_width(), workspace.winfo_width() + 2)
+                    button = self.app.local_model_button
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                    if width == 1024:
+                        self.assertGreaterEqual(
+                            self.app.gallery.page_label.winfo_width(),
+                            self.app.gallery.page_label.winfo_reqwidth(),
+                        )
+                    self.app.left_platform_canvas.yview_moveto(1)
+                    self.settle()
+                    save = self.app.sampling_save_button
+                    canvas = self.app.left_platform_canvas
+                    self.assertGreaterEqual(save.winfo_rooty(), canvas.winfo_rooty())
+                    self.assertLessEqual(save.winfo_rooty() + save.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+                    actual_width = self.root.winfo_width()
+                    self.app.show_single_reverse()
+                    self.settle()
+                    self.assertEqual(actual_width, self.root.winfo_width())
+                    self.app.single_settings_canvas.yview_moveto(1)
+                    self.settle()
+                    save = self.app.single_sampling_save_button
+                    canvas = self.app.single_settings_canvas
+                    self.assertLessEqual(save.winfo_rooty() + save.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+                    for child in self.app.single_image_run_button.master.winfo_children():
+                        self.assertGreaterEqual(child.winfo_width(), child.winfo_reqwidth())
+
+    def test_single_prompt_editor_saves_shared_values_and_cancel_preserves_them(self):
+        self.app.show_single_reverse()
+        self.settle()
+        dialog = self.app.open_prompt_editor()
+        dialog.qianyi_prompt_text.insert("1.0", "Describe only visible facts.")
+        dialog.qianyi_user_text.insert("1.0", "Keep clothing details.")
+        dialog.qianyi_format_box.set("词组标签")
+        dialog.qianyi_language_box.set("English")
+        dialog.qianyi_focus_box.set("风格")
+        dialog.qianyi_save_button.invoke()
+        self.settle()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertEqual("Describe only visible facts.", self.app.system_prompt_text.get("1.0", "end-1c"))
+        self.assertIn("Keep clothing details.", self.app._effective_prompt())
+        self.assertEqual("phrases", self.app.caption_style_var.get())
+        self.assertEqual("en", self.app.output_language_var.get())
+        self.assertEqual("风格", self.app.focus_label_var.get())
+        self.assertIn("字符", self.app.single_prompt_summary_var.get())
+        self.assertEqual("pack", self.app.single_reverse_frame.winfo_manager())
+        dialog = self.app.open_prompt_editor()
+        dialog.qianyi_prompt_text.delete("1.0", tk.END)
+        dialog.qianyi_prompt_text.insert("1.0", "Unsaved changes")
+        dialog.destroy()
+        self.assertEqual("Describe only visible facts.", self.app.system_prompt_text.get("1.0", "end-1c"))
+
+    def test_complete_local_settings_scroll_and_pin_actions_on_short_screen(self):
+        self.app.backend_var.set("local")
+        self.app.local_runtime_var.set("llamacpp")
+        self.app._backend_changed()
+        with mock.patch.object(self.root, "winfo_screenheight", return_value=768):
+            dialog = self.app.open_platform_config()
+            try:
+                self.settle()
+                self.assertLessEqual(dialog.winfo_height(), 668)
+                canvas = dialog.qianyi_settings_canvas
+                self.assertLess(canvas.yview()[1], 1)
+                canvas.yview_moveto(1)
+                self.settle()
+                save = next(
+                    widget for widget in self.app._walk_widget_tree()
+                    if isinstance(widget, ttk.Button)
+                    and widget.winfo_toplevel() == dialog
+                    and widget.cget("text") == "保存设置"
+                )
+                self.assertGreaterEqual(save.winfo_rooty(), dialog.winfo_rooty())
+                self.assertLessEqual(
+                    save.winfo_rooty() + save.winfo_height(),
+                    dialog.winfo_rooty() + dialog.winfo_height(),
+                )
+            finally:
+                dialog.destroy()
+
+    def test_complete_local_settings_scroll_on_short_displays_and_keep_save_visible(self):
+        self.app.backend_var.set("local")
+        self.app.local_runtime_var.set("llamacpp")
+        self.app._backend_changed()
+        with mock.patch.object(self.root, "winfo_screenheight", return_value=768):
+            dialog = self.app.open_platform_config()
+            self.settle()
+            self.assertLessEqual(dialog.winfo_height(), 668)
+            canvas = dialog.qianyi_settings_canvas
+            self.assertLess(canvas.yview()[1], 1)
+            canvas.yview_moveto(1)
+            self.settle()
+            buttons = [widget for widget in self.app._walk_widget_tree() if isinstance(widget, ttk.Button) and widget.winfo_toplevel() == dialog and widget.cget("text") == "保存设置"]
+            self.assertEqual(1, len(buttons))
+            save = buttons[0]
+            self.assertGreaterEqual(save.winfo_rooty(), dialog.winfo_rooty())
+            self.assertLessEqual(save.winfo_rooty() + save.winfo_height(), dialog.winfo_rooty() + dialog.winfo_height())
+            dialog.destroy()
 
 
 if __name__ == "__main__":

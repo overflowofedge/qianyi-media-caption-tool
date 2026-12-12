@@ -17,6 +17,8 @@ SOURCES = {
     "moonshot": "moonshot.cn",
     "qwen": "aliyun.com",
     "siliconflow": "siliconflow.cn",
+    "deepseek": "deepseek.com",
+    "zhipu": "bigmodel.cn",
 }
 FALLBACK_COLORS = {
     "volcengine": "#1769ff",
@@ -25,6 +27,8 @@ FALLBACK_COLORS = {
     "moonshot": "#171717",
     "qwen": "#6c55d9",
     "siliconflow": "#16a085",
+    "deepseek": "#4d6bfe",
+    "zhipu": "#3153d9",
 }
 
 
@@ -43,6 +47,8 @@ def fallback_icon(key: str) -> Image.Image:
         "moonshot": "K",
         "qwen": "Q",
         "siliconflow": "S",
+        "deepseek": "D",
+        "zhipu": "Z",
     }[key]
     font = ImageFont.load_default(size=18)
     bounds = draw.textbbox((0, 0), label, font=font)

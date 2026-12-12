@@ -3,6 +3,7 @@
 from pathlib import Path
 
 datas = [
+    ("strata_host.py", "."),
     ("assets/launch-qianyi.png", "assets"),
     ("assets/qianyi-app-icon.png", "assets"),
     ("assets/qianyi-app.ico", "assets"),
@@ -36,7 +37,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="MediaCaptionTool-3.6.8-Windows-x64",
+    name="MediaCaptionTool-3.6.9-Windows-x64",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

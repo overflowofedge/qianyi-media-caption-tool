@@ -82,7 +82,7 @@ def populate_public_project_rows(app: gui.CaptionApp) -> None:
             PUBLIC_PROJECT_PATH,
             "已完成",
             "48 / 48",
-            "2026-08-14 21:30",
+            "2026-12-12 15:30",
         ),
         (
             "产品素材复核",
@@ -90,7 +90,7 @@ def populate_public_project_rows(app: gui.CaptionApp) -> None:
             r"D:\Datasets\产品素材复核",
             "进行中",
             "66 / 120",
-            "2026-08-14 20:42",
+            "2026-12-12 14:42",
         ),
         (
             "短视频分镜",
@@ -98,7 +98,7 @@ def populate_public_project_rows(app: gui.CaptionApp) -> None:
             r"D:\Datasets\短视频分镜",
             "上次中断",
             "11 / 27",
-            "2026-08-13 23:18",
+            "2026-12-11 23:18",
         ),
     )
     for row in rows:
@@ -147,7 +147,6 @@ def main() -> None:
             root.deiconify()
 
             app.show_launch()
-            root.geometry("1900x1080+20+20")
             update_for(root, 0.35)
             capture(root, "launch.png")
 
@@ -176,6 +175,7 @@ def main() -> None:
             app.inspector_tabs.select(app.result_tab)
             app.right_tabs.select(app.task_settings_tab)
             app._toggle_sampling_panel(True)
+            app.left_platform_canvas.yview_moveto(0.5)
             update_for(root, 0.25)
             capture(root, "sampling.png")
 
@@ -183,6 +183,10 @@ def main() -> None:
             app.right_tabs.select(app.preview_tab)
             app.filter_var.set("孤立 TXT")
             app._filter_changed()
+            for row in app.tree.get_children():
+                values = list(app.tree.item(row, "values"))
+                values[1] = PUBLIC_PROJECT_PATH + r"\orphan-caption.txt"
+                app.tree.item(row, values=values)
             update_for(root, 0.25)
             capture(root, "orphan-txt.png")
 
@@ -190,6 +194,23 @@ def main() -> None:
             update_for(root, 0.3)
             capture(dialog, "platform-settings.png")
             dialog.destroy()
+
+            app.filter_var.set("全部状态")
+            app._filter_changed()
+            app.view_mode_var.set("gallery")
+            app._switch_view()
+            app.backend_var.set("local")
+            app.local_runtime_var.set("strata")
+            app._backend_changed()
+            app.left_platform_canvas.yview_moveto(0)
+            update_for(root, 0.3)
+            capture(root, "strata-models.png")
+            app.left_platform_canvas.yview_moveto(0.5)
+            update_for(root, 0.3)
+            capture(root, "strata-sampling.png")
+            app.show_single_reverse()
+            update_for(root, 0.3)
+            capture(root, "single-strata.png")
 
             app.show_system_info()
             update_for(root, 0.3)
