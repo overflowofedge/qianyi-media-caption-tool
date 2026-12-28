@@ -19,7 +19,12 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 
-RELEASE_API = "https://api.github.com/repos/Niko1221/Strata/releases/latest"
+RELEASES_API = "https://api.github.com/repos/Niko1221/Strata/releases"
+RELEASE_API = RELEASES_API + "/latest"
+RELEASE_DOWNLOAD = "https://github.com/Niko1221/Strata/releases/download/"
+RELEASE_TAG = r"v\d+(?:\.\d+)+"
+CONTROL_PACKAGE = r"strata-control-[\d.]+-windows-x86_64\.zip"
+QWEN_PACKAGE = r"strata-q4-lite-[\d.]+-windows-x86_64-cuda-cuda13\.tar\.gz"
 STRATA_CONTEXT_DEFAULT = 8192
 STRATA_MODEL_HF = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata"
 STRATA_MODEL_MS = "https://modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata"
@@ -69,7 +74,17 @@ def runtime_layout(directory: str | Path = "") -> dict:
     marker = root / "runtime.json"
     if not marker.is_file():
         raise ValueError("尚未准备 Strata 运行库，请点击“准备 / 更新内核”")
-    data = json.loads(marker.read_text(encoding="utf-8"))
+    return _validated_runtime_layout(root, json.loads(marker.read_text(encoding="utf-8")))
+
+
+def _control_python(control: Path) -> Path | None:
+    return next((p for p in (control / "python" / "python.exe",
+                             control / "runtime" / "python.exe",
+                             control / "runtime" / "python" / "python.exe") if p.is_file()), None)
+
+
+def _validated_runtime_layout(root: Path, marker: dict) -> dict:
+    data = dict(marker)
     for key in ("control", "engine"):
         component = Path(data.get(key) or "")
         if not component.name or component.is_absolute() or len(component.parts) != 1:
@@ -79,11 +94,7 @@ def runtime_layout(directory: str | Path = "") -> dict:
             raise ValueError(f"Strata {key} 目录不完整，请重新准备运行库")
     data["root"] = root
     data["exe"] = data["engine"] / "strata-q4-lite.exe"
-    data["python"] = next((p for p in (
-        data["control"] / "python" / "python.exe",
-        data["control"] / "runtime" / "python.exe",
-        data["control"] / "runtime" / "python" / "python.exe",
-    ) if p.is_file()), None)
+    data["python"] = _control_python(data["control"])
     if not data["exe"].is_file() or data["python"] is None:
         raise ValueError("Strata 运行库文件不完整，请重新准备内核")
     return data
@@ -118,72 +129,147 @@ def _download(session, url: str, target: Path, size: int, digest: str, progress,
     temporary.replace(target)
 
 
-def _latest_packages(session):
-    response = session.get(RELEASE_API, timeout=(15, 30))
-    if response.status_code in (403, 429):
-        # Public GitHub API limits are shared by many users behind a proxy.
-        # Resolve the official stable release and read its own package feed.
-        response = session.get("https://github.com/Niko1221/Strata/releases/latest", timeout=(15, 30))
-        response.raise_for_status()
-        match = re.fullmatch(r"/Niko1221/Strata/releases/tag/(v[\d.]+)", urlsplit(response.url).path)
-        if not match:
-            raise ValueError("无法确认 Strata 官方最新版本，请稍后重新准备内核")
-        tag = match[1]
-        base = f"https://github.com/Niko1221/Strata/releases/download/{tag}/"
-        response = session.get(base + "strata-feed.json", timeout=(15, 30))
-        response.raise_for_status()
-        feed = response.json()
-        packages = [*feed.get("control", {}).get("packages", []),
-                    *feed.get("shape_engines", {}).get("packages", [])]
-        assets = {}
-        for package in packages:
-            url = urljoin(base, package.get("url", ""))
-            if not url.startswith("https://github.com/Niko1221/Strata/releases/download/"):
-                continue
-            name = urlsplit(url).path.rsplit("/", 1)[-1]
-            assets[name] = {"name": name, "browser_download_url": url, "size": package["size"]}
-        assets["SHA256SUMS.txt"] = {"browser_download_url": base + "SHA256SUMS.txt"}
-    else:
-        response.raise_for_status()
-        release = response.json()
-        tag = str(release["tag_name"])
-        assets = {item["name"]: item for item in release["assets"]}
-        response = session.get(assets["strata-feed.json"]["browser_download_url"], timeout=(15, 30))
-        response.raise_for_status()
-        feed = response.json()
+def _version_key(value: str) -> tuple[int, ...]:
+    return tuple(int(v) for v in re.search(r"\d+(?:\.\d+)+", value)[0].split("."))
+
+
+def _compatible_names(assets: dict) -> dict[str, str] | None:
+    controls = [name for name in assets if re.fullmatch(CONTROL_PACKAGE, name)]
+    engines = [name for name in assets if re.fullmatch(QWEN_PACKAGE, name)]
+    if not controls or not engines or "SHA256SUMS.txt" not in assets:
+        return None
+    return {"control": max(controls, key=_version_key), "engine": max(engines, key=_version_key)}
+
+
+def _feed_packages(feed):
+    return [*feed.get("control", {}).get("packages", []),
+            *feed.get("shape_engines", {}).get("packages", [])]
+
+
+def _feed_for_release(session, tag, release=None):
+    """Use only packages owned by this stable release, not cross-tag feed entries."""
+    base = RELEASE_DOWNLOAD + tag + "/"
+    response = session.get(base + "strata-feed.json", timeout=(15, 30))
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    feed = response.json()
+    assets = {}
+    for package in _feed_packages(feed):
+        url = urljoin(base, package.get("url", ""))
+        name = urlsplit(url).path.rsplit("/", 1)[-1]
+        if url != base + name or not (re.fullmatch(CONTROL_PACKAGE, name) or re.fullmatch(QWEN_PACKAGE, name)):
+            continue
+        size = package.get("size")
+        if not isinstance(size, int) or size <= 0:
+            continue
+        assets[name] = {"name": name, "browser_download_url": url, "size": size,
+                        "sha256": package.get("sha256")}
+    assets["SHA256SUMS.txt"] = {"browser_download_url": base + "SHA256SUMS.txt"}
+    if release is not None:
+        # When the API is available, require the exact package to be present in
+        # this tag's actual release assets as well as its official feed.
+        published = {item["name"]: item for item in release["assets"]}
+        assets = {name: asset for name, asset in assets.items()
+                  if name in published and published[name]["browser_download_url"] == asset["browser_download_url"]
+                  and (name == "SHA256SUMS.txt" or published[name]["size"] == asset["size"])}
     return tag, assets, feed
 
 
+def _latest_packages(session, *, check=lambda: None):
+    response = session.get(RELEASE_API, timeout=(15, 30))
+    api_available = response.status_code not in (403, 429)
+    if api_available:
+        response.raise_for_status()
+        release = response.json()
+        tag = str(release["tag_name"])
+    else:
+        # Public GitHub API limits are shared by many users behind a proxy.
+        response = session.get("https://github.com/Niko1221/Strata/releases/latest", timeout=(15, 30))
+        response.raise_for_status()
+        match = re.fullmatch(r"/Niko1221/Strata/releases/tag/(" + RELEASE_TAG + r")", urlsplit(response.url).path)
+        if not match:
+            raise ValueError("无法确认 Strata 官方最新版本，请稍后重新准备内核")
+        tag, release = match[1], None
+    if not re.fullmatch(RELEASE_TAG, tag):
+        raise ValueError("无法确认 Strata 官方正式版本，请稍后重新准备内核")
+    check()
+    latest = _feed_for_release(session, tag, release)
+    if latest is not None and _compatible_names(latest[1]):
+        return latest
+
+    # Model-specific releases may ship only the engine they updated. The latest
+    # feed can point to older Qwen4 archives; use that tag's own Control, feed
+    # and checksum file rather than mixing components across releases.
+    candidates = set()
+    if latest is not None:
+        for package in _feed_packages(latest[2]):
+            url = urljoin(RELEASE_DOWNLOAD + tag + "/", package.get("url", ""))
+            match = re.fullmatch(re.escape(RELEASE_DOWNLOAD) + "(" + RELEASE_TAG + ")/(" + QWEN_PACKAGE + ")", url)
+            if match and _version_key(match[1]) < _version_key(tag):
+                candidates.add(match[1])
+    checked = {tag}
+    for candidate in sorted(candidates, key=_version_key, reverse=True):
+        check()
+        checked.add(candidate)
+        previous = _feed_for_release(session, candidate)
+        if previous is not None and _compatible_names(previous[1]):
+            return previous
+
+    # If the feed drops historical references, search recent stable releases
+    # through the API too. Never select a draft, prerelease or a future tag.
+    if api_available:
+        response = session.get(RELEASES_API, params={"per_page": 30}, timeout=(15, 30))
+        if response.status_code not in (403, 429):
+            response.raise_for_status()
+            releases = [item for item in response.json()
+                        if not item.get("draft") and not item.get("prerelease")
+                        and re.fullmatch(RELEASE_TAG, str(item.get("tag_name", "")))
+                        and item["tag_name"] not in checked
+                        and _version_key(item["tag_name"]) < _version_key(tag)]
+            for item in sorted(releases, key=lambda item: _version_key(item["tag_name"]), reverse=True):
+                check()
+                if not _compatible_names({asset["name"]: asset for asset in item["assets"]}):
+                    continue
+                previous = _feed_for_release(session, item["tag_name"], item)
+                if previous is not None and _compatible_names(previous[1]):
+                    return previous
+    raise ValueError("未找到同时提供 Windows NVIDIA Qwen4 CUDA 13 内核和 Control 的 Strata 正式发行版；已有运行库未更改")
+
+
 def install_latest_runtime(directory: str | Path = "", *, progress=lambda _s: None, check=lambda: None) -> dict:
-    """Download verified official Windows packages into our own cache only."""
+    """Download a compatible, verified official Windows release into our own cache only."""
     root = Path(directory) if directory else runtime_home()
     root.mkdir(parents=True, exist_ok=True)
     with requests.Session() as session:
         session.headers["User-Agent"] = "Qianyi-MediaCaptionTool"
-        progress("查询 Strata 最新正式版")
-        tag, assets, feed = _latest_packages(session)
-        controls = [name for name in assets if re.fullmatch(r"strata-control-[\d.]+-windows-x86_64\.zip", name)]
-        engines = [name for name in assets if re.fullmatch(r"strata-q4-lite-[\d.]+-windows-x86_64-cuda-cuda13\.tar\.gz", name)]
-        if not controls or not engines:
-            raise ValueError("最新 Strata 发行版没有适用的 Windows NVIDIA Qwen4 内核")
-        version_key = lambda name: tuple(int(v) for v in re.search(r"-(\d+(?:\.\d+)+)-", name)[1].split("."))
-        names = {"control": max(controls, key=version_key), "engine": max(engines, key=version_key)}
+        progress("查询 Strata 兼容正式版")
+        tag, assets, _ = _latest_packages(session, check=check)
+        names = _compatible_names(assets)
+        if names is None:
+            raise ValueError("Strata 正式发行版没有适用的 Windows NVIDIA Qwen4 内核")
+        progress(f"选择 Strata {tag} 兼容运行库")
         checksums_response = session.get(assets["SHA256SUMS.txt"]["browser_download_url"], timeout=(15, 30))
         checksums_response.raise_for_status()
         sums = {line.split()[1].lstrip("*"): line.split()[0] for line in checksums_response.text.splitlines() if len(line.split()) == 2}
-        feed_raw = json.dumps(feed)
+        for name in names.values():
+            if name not in sums or not re.fullmatch(r"[0-9a-fA-F]{64}", sums[name]):
+                raise ValueError(f"官方发布清单缺少或无效的 {name} 校验信息，未安装")
+            feed_digest = assets[name].get("sha256")
+            if feed_digest is not None and str(feed_digest).lower() != sums[name].lower():
+                raise ValueError(f"官方发布清单与 {name} 的 SHA-256 不一致，未安装")
         destinations = {}
         for kind, name in names.items():
             check()
-            if name not in sums or name not in feed_raw:
-                raise ValueError(f"官方发布清单缺少 {name}，未安装")
             archive = root / name
-            _download(session, assets[name]["browser_download_url"], archive, int(assets[name]["size"]), sums[name], progress, check)
+            _download(session, assets[name]["browser_download_url"], archive, int(assets[name]["size"]), sums[name].lower(), progress, check)
             destination = root / name.removesuffix(".tar.gz").removesuffix(".zip")
             expected = "strata_control" if kind == "control" else "strata-q4-lite.exe"
-            complete = (destination / expected).exists()
-            if kind == "control":
-                complete = complete and (destination / "python" / "python.exe").is_file()
+            def is_complete(path):
+                return ((path / expected).exists() and _control_python(path) is not None
+                        if kind == "control" else (path / expected).is_file())
+
+            complete = is_complete(destination)
             if not complete:
                 progress(f"解压并验证 {kind}")
                 stage = Path(tempfile.mkdtemp(prefix=".extract-", dir=root))
@@ -200,7 +286,7 @@ def install_latest_runtime(directory: str | Path = "", *, progress=lambda _s: No
                             bundle.extractall(stage, filter="data")
                     # Official archives may carry a single containing folder.
                     candidates = [stage, *[p for p in stage.iterdir() if p.is_dir()]]
-                    source = next((p for p in candidates if (p / expected).exists()), None)
+                    source = next((p for p in candidates if is_complete(p)), None)
                     if source is None:
                         raise ValueError(f"Strata {kind} 压缩包结构不完整")
                     if destination.exists():
@@ -212,11 +298,13 @@ def install_latest_runtime(directory: str | Path = "", *, progress=lambda _s: No
                         shutil.rmtree(stage)
             destinations[kind] = destination.name
         marker = {"release": tag, **destinations}
+        layout = _validated_runtime_layout(root, marker)
+        check()
         temporary = root / "runtime.json.tmp"
         temporary.write_text(json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(root / "runtime.json")
     progress(f"Strata {tag} 运行库已就绪")
-    return runtime_layout(root)
+    return layout
 
 
 def discover_qwen4_files(model: str | Path) -> dict[str, str]:
